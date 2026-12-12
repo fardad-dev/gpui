@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
     FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
+    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, WrapBoundary,
+    WrappedLineLayout, font, point, px,
 };
 use std::{
     borrow::Cow,
@@ -298,6 +299,83 @@ fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
                 glyph.position.x,
                 layout.width
             );
+        }
+    }
+
+    Ok(())
+}
+
+/// A paragraph that holds right-to-left text reads from its first row down, whichever direction
+/// it starts in: the first row opens the text, and each row is one stretch of it that follows the
+/// row before (zed-industries/gpui#438). The platform returns the whole paragraph as one line in
+/// display order, where the opening of a right-to-left paragraph is rightmost, so wrapping it
+/// from the left used to put the closing words on the first row.
+#[test]
+fn wrapped_right_to_left_paragraphs_read_from_the_first_row_down() -> Result<()> {
+    let platform_text_system = text_system_with_ibm_plex()?;
+    let window_text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    let font_size = px(14.);
+    let line_height = px(20.);
+
+    for text in [
+        // The text of the issue.
+        "هذا نص عربي طويل لاختبار التفاف الأسطر من اليمين إلى اليسار",
+        "זהו טקסט עברי ארוך שנועד לבדוק את גלישת השורות מימין לשמאל",
+        // A right-to-left paragraph with left-to-right words in it.
+        "هذا نص عربي يحتوي على كلمات English داخل الفقرة ويجب أن يلتف بالترتيب الصحيح",
+        // A left-to-right paragraph with right-to-left words in it.
+        "This English paragraph holds the words هذا نص عربي طويل inside it and wraps over rows.",
+    ] {
+        let unwrapped_width = layout_text(&*platform_text_system, text)?.width;
+        let runs = [TextRun {
+            len: text.len(),
+            font: font("IBM Plex Sans"),
+            ..Default::default()
+        }];
+        for rows_to_fill in [2., 3., 5.] {
+            let wrap_width = unwrapped_width / rows_to_fill;
+            let lines = window_text_system.shape_text(
+                text.into(),
+                font_size,
+                &runs,
+                Some(wrap_width),
+                None,
+            )?;
+            assert_eq!(lines.len(), 1);
+            let rows = wrapped_rows(&lines[0], text);
+            let context = format!("{text:?} wrapped to {wrap_width:?}: {rows:?}");
+
+            assert!(rows.len() > 1, "{context}");
+            assert_eq!(rows[0].first_index, 0, "{context}");
+            for pair in rows.windows(2) {
+                assert!(pair[0].last_index < pair[1].first_index, "{context}");
+            }
+            for (row_ix, row) in rows.iter().enumerate() {
+                // White space that ends a row hangs past its edge, on either side of it: the
+                // row's text starts at the row's start and fits the wrap width.
+                let (ink_start_x, ink_end_x) = row.ink.expect("a row holds text");
+                assert!(
+                    (ink_start_x - row.start_x).abs() <= px(0.5),
+                    "row {row_ix} starts its text at {ink_start_x:?}: {context}"
+                );
+                assert!(
+                    ink_end_x - row.start_x <= wrap_width + px(0.5),
+                    "row {row_ix} is too wide: {context}"
+                );
+                // A click in the middle of a row lands on the text of that row.
+                let click = point(
+                    (row.end_x - row.start_x) / 2.,
+                    line_height * row_ix as f32 + line_height / 2.,
+                );
+                let index = lines[0]
+                    .index_for_position(click, line_height)
+                    .map_err(|index| anyhow::anyhow!("click {click:?} missed, {index}"))?;
+                assert!(
+                    (row.first_index..=row.last_index).contains(&index),
+                    "a click on row {row_ix} found index {index}: {context}"
+                );
+            }
         }
     }
 
@@ -1618,6 +1696,62 @@ fn graphemes_no_font_covers_are_reported() -> Result<()> {
     text_system.layout_line(&text, px(16.), &runs);
     assert_eq!(sink.take(), []);
     Ok(())
+}
+
+/// One row of a wrapped line: the lowest and highest text index among its glyphs, the part of
+/// the unwrapped line it covers, and the extent of its glyphs that are not white space.
+#[derive(Debug)]
+struct WrappedRow {
+    first_index: usize,
+    last_index: usize,
+    start_x: Pixels,
+    end_x: Pixels,
+    /// Where the leftmost glyph that is not white space starts and the rightmost one ends.
+    ink: Option<(Pixels, Pixels)>,
+}
+
+/// The rows `line`, which wraps `text`, wraps into, in the order they are painted from the top.
+fn wrapped_rows(line: &WrappedLineLayout, text: &str) -> Vec<WrappedRow> {
+    let mut rows: Vec<WrappedRow> = Vec::new();
+    let mut boundaries = line.wrap_boundaries.iter().peekable();
+    let glyphs: Vec<(WrapBoundary, &gpui::ShapedGlyph)> = line
+        .unwrapped_layout
+        .runs
+        .iter()
+        .enumerate()
+        .flat_map(|(run_ix, run)| {
+            run.glyphs
+                .iter()
+                .enumerate()
+                .map(move |(glyph_ix, glyph)| (WrapBoundary { run_ix, glyph_ix }, glyph))
+        })
+        .collect();
+    for (ix, (boundary, glyph)) in glyphs.iter().enumerate() {
+        if rows.is_empty() || boundaries.next_if_eq(&boundary).is_some() {
+            if let Some(previous) = rows.last_mut() {
+                previous.end_x = glyph.position.x;
+            }
+            rows.push(WrappedRow {
+                first_index: usize::MAX,
+                last_index: 0,
+                start_x: glyph.position.x,
+                end_x: line.unwrapped_layout.width,
+                ink: None,
+            });
+        }
+        let row = rows.last_mut().expect("a row was pushed");
+        row.first_index = row.first_index.min(glyph.index);
+        row.last_index = row.last_index.max(glyph.index);
+        if !text[glyph.index..].starts_with(char::is_whitespace) {
+            // A glyph ends where the next one in the line starts.
+            let end_x = glyphs
+                .get(ix + 1)
+                .map_or(line.unwrapped_layout.width, |(_, next)| next.position.x);
+            let (start_x, _) = row.ink.unwrap_or((glyph.position.x, end_x));
+            row.ink = Some((start_x, end_x));
+        }
+    }
+    rows
 }
 
 /// The glyph shaped for the character at `index`.

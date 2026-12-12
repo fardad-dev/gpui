@@ -1,3 +1,4 @@
+mod bidi_wrap;
 mod font_face_info;
 mod font_fallbacks;
 mod font_features;
