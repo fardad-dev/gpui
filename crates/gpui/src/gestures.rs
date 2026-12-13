@@ -586,7 +586,8 @@ struct ActiveTouch {
     /// Retained across stationary samples so prediction corrections cannot
     /// reverse a pan when integer browser coordinates repeat.
     last_movement: Point<Pixels>,
-    /// Samples at the times the platform took them ([`TouchEvent::timestamp`]).
+    /// Samples at [`TouchEvent::timestamp`] when the platform reports it, at
+    /// dispatch time otherwise.
     velocity_tracker: VelocityTracker,
 }
 
@@ -1119,7 +1120,12 @@ struct VelocityTracker {
 }
 
 impl VelocityTracker {
+    /// Records a sample. A time earlier than the newest sample's is taken as
+    /// the newest sample's, so sample times never run backwards.
     fn push(&mut self, time: Instant, position: Point<Pixels>) {
+        let time = self
+            .latest_sample_time()
+            .map_or(time, |latest| time.max(latest));
         self.samples.push_back((time, position));
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
@@ -2139,6 +2145,43 @@ mod tests {
         }
         recognizer.handle_event_at(
             &event(TouchPhase::Ended, 6),
+            sampled(6) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref().expect("the release flings");
+        assert!(
+            (momentum.speed - 1000.).abs() < 10.,
+            "expected ≈1000 px/s, got {} px/s",
+            momentum.speed
+        );
+    }
+
+    #[test]
+    fn a_sample_stamped_before_the_newest_does_not_stop_a_fling() {
+        // A steady 1000 px/s pan whose last report repeats the newest
+        // position under an older timestamp. Taken at face value it would
+        // be the newest sample, and the release would look like it followed
+        // a pause.
+        let start = Instant::now();
+        let sampled = |step: u64| start + Duration::from_millis(16 * step);
+        let event = |phase, step: u64, timestamp| TouchEvent {
+            timestamp: Some(timestamp),
+            ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0, sampled(0)), sampled(0));
+        for step in 1..=6 {
+            recognizer.handle_event_at(
+                &event(TouchPhase::Moved, step, sampled(step)),
+                sampled(step) + Duration::from_millis(1),
+            );
+        }
+        recognizer.handle_event_at(
+            &event(TouchPhase::Moved, 6, sampled(6) - Duration::from_millis(50)),
+            sampled(6) + Duration::from_millis(1),
+        );
+        recognizer.handle_event_at(
+            &event(TouchPhase::Ended, 6, sampled(6) + Duration::from_millis(1)),
             sampled(6) + Duration::from_millis(2),
         );
 
