@@ -74,7 +74,7 @@ classify() {
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
         crates/gpui_visual_tests/*) natives ;;
-        .github/workflows/visual.yml | .github/scripts/visual-baseline.sh) ;;
+        .github/workflows/visual.yml | .github/scripts/visual-*.sh) ;;
 
         # These backends also compile on the native hosts.
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
