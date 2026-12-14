@@ -1584,9 +1584,8 @@ fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::I
 
 /// cosmic-text 0.19 appends runs in source order even though each RTL run
 /// is shaped in visual order. Repair this before layout assigns positions.
-/// Remove once ShapeWord::build handles RTL runs upstream:
-/// <https://github.com/pop-os/cosmic-text/blob/0.19.0/src/shape.rs#L842-L882>
-/// GPUI tracking: <https://github.com/zed-industries/gpui/pull/363>.
+/// Remove this workaround once we use a version of cosmic-text that fixes
+/// <https://github.com/pop-os/cosmic-text/issues/564>.
 fn order_runs_in_rtl_words(line: &mut ShapeLine) {
     for span in &mut line.spans {
         if !span.level.is_rtl() {
