@@ -1059,6 +1059,24 @@ impl VelocityTracker {
         self.samples.back().map(|(time, _)| *time)
     }
 
+    /// How long the finger has been at its newest position: the time from
+    /// the first of the trailing samples that share the newest position to
+    /// the newest sample. Only the stillness the samples show counts, so the
+    /// hold starts at the first held sample, not at the last moved one.
+    fn held_for(&self) -> Duration {
+        let Some(&(newest_time, newest_position)) = self.samples.back() else {
+            return Duration::ZERO;
+        };
+        let held_since = self
+            .samples
+            .iter()
+            .rev()
+            .take_while(|(_, position)| *position == newest_position)
+            .last()
+            .map_or(newest_time, |(time, _)| *time);
+        newest_time.duration_since(held_since)
+    }
+
     /// The velocity at the newest sample, in pixels per second.
     ///
     /// Fits a second-degree polynomial by least squares over the trailing
@@ -1099,14 +1117,17 @@ impl VelocityTracker {
         if times_seconds.len() < 3 {
             return point(endpoint_estimate(&horizontal), endpoint_estimate(&vertical));
         }
+        let held_for = self.held_for();
         point(
             release_velocity(
                 endpoint_estimate(&horizontal),
                 quadratic_velocity_at_newest(&times_seconds, &horizontal),
+                held_for,
             ),
             release_velocity(
                 endpoint_estimate(&vertical),
                 quadratic_velocity_at_newest(&times_seconds, &vertical),
+                held_for,
             ),
         )
     }
@@ -1148,17 +1169,16 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
 /// from two estimates [`VelocityTracker::velocity`] makes over its trailing
 /// window: `endpoint`, the window's average speed, and `fitted`, the speed at
 /// the newest sample from [`quadratic_velocity_at_newest`] (`None` when the
-/// samples are too degenerate to fit).
+/// samples are too degenerate to fit). `held_for` is how long the finger has
+/// been at its newest position, from [`VelocityTracker::held_for`].
 ///
-/// The fit can come out tiny, or pointing the other way, when the newest
-/// sample sits behind the trend: a last report extrapolated past the finger,
-/// then the real position. The displacement over the window is the sturdier
-/// of the two, so when they disagree in sign the fit is not trusted and the
-/// window's average is taken. When they agree, the larger speed is kept: a
-/// flick that accelerated keeps its release speed, and one that slowed at the
-/// very end keeps the speed it had over the window. A slow drag leaves both
-/// small and still does not fling.
-fn release_velocity(endpoint: f32, fitted: Option<f64>) -> f32 {
+/// A fit can point back against the drag when the newest sample sits behind
+/// the trend, such as a last report repeated after the finger slowed. Then
+/// the window's average is taken instead, since the displacement over the
+/// window is the sturdier estimate. If the finger also held still for
+/// [`VELOCITY_ASSUME_STOPPED_GAP`] or more before the release, the release is
+/// zero: the finger had stopped, so nothing flings.
+fn release_velocity(endpoint: f32, fitted: Option<f64>, held_for: Duration) -> f32 {
     let Some(fitted) = fitted.map(|fitted| fitted as f32) else {
         return endpoint;
     };
@@ -1166,10 +1186,13 @@ fn release_velocity(endpoint: f32, fitted: Option<f64>) -> f32 {
     if endpoint == 0. {
         return fitted;
     }
-    if fitted.signum() != endpoint.signum() {
-        return endpoint;
+    if fitted.signum() == endpoint.signum() {
+        return fitted;
     }
-    endpoint.signum() * fitted.abs().max(endpoint.abs())
+    if held_for >= VELOCITY_ASSUME_STOPPED_GAP {
+        return 0.;
+    }
+    endpoint
 }
 
 #[cfg(test)]
@@ -2408,28 +2431,53 @@ mod tests {
 
     #[test]
     fn release_velocity_without_a_fit_is_the_endpoint() {
-        assert_eq!(release_velocity(120., None), 120.);
-        assert_eq!(release_velocity(-120., None), -120.);
+        assert_eq!(release_velocity(120., None, Duration::ZERO), 120.);
+        assert_eq!(release_velocity(-120., None, Duration::ZERO), -120.);
     }
 
     #[test]
     fn release_velocity_without_an_endpoint_is_the_fit() {
-        assert_eq!(release_velocity(0., Some(80.)), 80.);
-        assert_eq!(release_velocity(0., Some(-80.)), -80.);
+        assert_eq!(release_velocity(0., Some(80.), Duration::ZERO), 80.);
+        assert_eq!(release_velocity(0., Some(-80.), Duration::ZERO), -80.);
     }
 
     #[test]
     fn release_velocity_trusts_the_endpoint_when_the_fit_points_the_other_way() {
-        assert_eq!(release_velocity(100., Some(-300.)), 100.);
-        assert_eq!(release_velocity(-100., Some(300.)), -100.);
+        assert_eq!(release_velocity(100., Some(-300.), Duration::ZERO), 100.);
+        assert_eq!(release_velocity(-100., Some(300.), Duration::ZERO), -100.);
     }
 
     #[test]
-    fn release_velocity_keeps_the_larger_speed_when_both_agree() {
-        assert_eq!(release_velocity(100., Some(300.)), 300.);
-        assert_eq!(release_velocity(300., Some(100.)), 300.);
-        assert_eq!(release_velocity(-100., Some(-300.)), -300.);
-        assert_eq!(release_velocity(-300., Some(-100.)), -300.);
+    fn release_velocity_is_zero_when_the_fit_points_the_other_way_and_the_finger_held_still() {
+        assert_eq!(
+            release_velocity(100., Some(-300.), VELOCITY_ASSUME_STOPPED_GAP),
+            0.
+        );
+        assert_eq!(
+            release_velocity(-100., Some(300.), VELOCITY_ASSUME_STOPPED_GAP),
+            0.
+        );
+        assert_eq!(
+            release_velocity(
+                100.,
+                Some(-300.),
+                VELOCITY_ASSUME_STOPPED_GAP - Duration::from_millis(1)
+            ),
+            100.
+        );
+    }
+
+    #[test]
+    fn release_velocity_keeps_the_fit_when_both_agree() {
+        assert_eq!(release_velocity(100., Some(300.), Duration::ZERO), 300.);
+        assert_eq!(release_velocity(300., Some(100.), Duration::ZERO), 100.);
+        assert_eq!(release_velocity(-100., Some(-300.), Duration::ZERO), -300.);
+        assert_eq!(release_velocity(-300., Some(-100.), Duration::ZERO), -100.);
+        // A held finger does not change a release where both estimates agree.
+        assert_eq!(
+            release_velocity(100., Some(300.), VELOCITY_ASSUME_STOPPED_GAP),
+            300.
+        );
     }
 
     #[test]
@@ -2465,11 +2513,106 @@ mod tests {
             sampled(10) + Duration::from_millis(2),
         );
 
+        // The release is the window's average, computed from the samples: the
+        // window runs from the newest sample (step 10, 167 ms) back to the
+        // oldest one within VELOCITY_WINDOW (step 5, 83.5 ms; step 4 is 100.2
+        // ms old). The finger went from y = 185 to y = 296 over that span, so
+        // the average is 111 px up in 83.5 ms. The last movement (step 8) is
+        // 33.4 ms before the newest sample, under VELOCITY_ASSUME_STOPPED_GAP,
+        // so the hold does not zero the release.
+        let window_start = 5;
+        let expected_speed = (finger_y(window_start) - finger_y(10)).abs()
+            / (sampled(10) - sampled(window_start)).as_secs_f32();
+        let momentum = recognizer.momentum.as_ref().expect("the release flings");
+        assert!(
+            momentum.direction.y < 0.,
+            "the release flung back against the drag: {:?}",
+            momentum.direction
+        );
+        assert!(
+            (momentum.speed - expected_speed).abs() < 1.,
+            "expected ≈{expected_speed} px/s, got {} px/s",
+            momentum.speed
+        );
+    }
+
+    #[test]
+    fn a_drag_followed_by_a_held_finger_does_not_fling() {
+        // Samples every 16 ms: the finger drags down 90 px over three
+        // intervals, then holds still for four more samples before the lift.
+        // The window's average points down the drag (90 px over 96 ms, about
+        // 937 px/s), but the finger was still for the last 64 ms, so the
+        // release must not fling in either direction.
+        let start = Instant::now();
+        let sampled = |step: usize| start + Duration::from_millis(16 * step as u64);
+        let finger_y = [0., 30., 60., 90., 90., 90., 90.];
+        let last = finger_y.len() - 1;
+        let event = |phase, step: usize, timestamp: Instant| TouchEvent {
+            timestamp: Some(timestamp),
+            ..touch_event(TouchId(1), phase, 50., finger_y[step])
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0, sampled(0)), sampled(0));
+        for step in 1..=last {
+            recognizer.handle_event_at(
+                &event(TouchPhase::Moved, step, sampled(step)),
+                sampled(step) + Duration::from_millis(1),
+            );
+        }
+        recognizer.handle_event_at(
+            &event(
+                TouchPhase::Ended,
+                last,
+                sampled(last) + Duration::from_millis(1),
+            ),
+            sampled(last) + Duration::from_millis(2),
+        );
+
         let momentum = recognizer.momentum.as_ref();
         assert!(
-            momentum.is_none_or(|momentum| momentum.direction.y < 0.),
-            "the release flung back against the drag: {:?}",
-            momentum.map(|momentum| momentum.direction)
+            momentum.is_none(),
+            "the held finger flung at {:?} px/s",
+            momentum.map(|momentum| momentum.speed)
+        );
+    }
+
+    #[test]
+    fn a_decelerating_drag_below_the_fling_speed_does_not_fling() {
+        // Samples every 16 ms while the drag slows down. The quadratic fit at
+        // the lift is about 45.7 px/s, under min_fling_velocity (50). The
+        // window's average is about 84 px/s, and it must not replace the fit.
+        // The pan starts on the last sample, 8.1 px from the press, just past
+        // touch_slop (8 px), so the release goes through the pan path.
+        let start = Instant::now();
+        let sampled = |step: usize| start + Duration::from_millis(16 * step as u64);
+        let finger_y = [0., 1.5, 3.4, 5.1, 6.4, 7.4, 8.1];
+        let last = finger_y.len() - 1;
+        let event = |phase, step: usize, timestamp: Instant| TouchEvent {
+            timestamp: Some(timestamp),
+            ..touch_event(TouchId(1), phase, 50., finger_y[step])
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0, sampled(0)), sampled(0));
+        for step in 1..=last {
+            recognizer.handle_event_at(
+                &event(TouchPhase::Moved, step, sampled(step)),
+                sampled(step) + Duration::from_millis(1),
+            );
+        }
+        recognizer.handle_event_at(
+            &event(
+                TouchPhase::Ended,
+                last,
+                sampled(last) + Duration::from_millis(1),
+            ),
+            sampled(last) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref();
+        assert!(
+            momentum.is_none(),
+            "a slow drag flung at {:?} px/s",
+            momentum.map(|momentum| momentum.speed)
         );
     }
 
