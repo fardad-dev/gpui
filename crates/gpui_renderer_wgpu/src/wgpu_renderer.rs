@@ -2209,7 +2209,7 @@ impl WgpuRenderer {
         self.surface_config.alpha_mode = alpha_mode;
         // The new surface may support other present modes than the first one did (a surface
         // that offers only Fifo rejects Mailbox), so check its capabilities. Without an adapter,
-        // keep the mode that the first configuration validated.
+        // the surface keeps the present mode it was last configured with.
         if let Some(mode) = config.preferred_present_mode {
             let supported = self.context.as_ref().and_then(|context| {
                 context
