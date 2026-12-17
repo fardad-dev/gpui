@@ -71,6 +71,10 @@ struct StateInner {
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    /// The uniform height that `with_uniform_item_height` or `reset_with_uniform_height`
+    /// gave the items. Rows spliced in later and rows a width change forgets get it again,
+    /// until a new hint replaces it.
+    item_height_hint: Option<Pixels>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -320,6 +324,7 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            item_height_hint: None,
         })))
     }
 
@@ -351,6 +356,7 @@ impl ListState {
         {
             let mut state = self.0.borrow_mut();
             let size_hint = size(px(0.), height);
+            state.item_height_hint = Some(height);
             state.items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
                     size_hint: Some(item.size_hint().unwrap_or(size_hint)),
@@ -373,6 +379,7 @@ impl ListState {
     /// uniform height hint so the scrollbar thumb is correctly sized from the first
     /// frame even for off-screen items.
     pub fn reset_with_uniform_height(&self, element_count: usize, height: Pixels) {
+        self.0.borrow_mut().item_height_hint = Some(height);
         self.reset_with_size_hint(element_count, Some(size(px(0.), height)));
     }
 
@@ -500,7 +507,7 @@ impl ListState {
         let replacements = focus_handles.into_iter().map(|focus_handle| {
             spliced_count += 1;
             ListItem::Unmeasured {
-                size_hint: None,
+                size_hint: state.item_height_hint.map(|height| size(px(0.), height)),
                 focus_handle,
             }
         });
@@ -1610,7 +1617,7 @@ impl Element for List {
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: state.item_height_hint.map(|height| size(px(0.), height)),
                     focus_handle: item.focus_handle(),
                 }),
                 (),
@@ -3005,6 +3012,53 @@ mod test {
             painted.borrow().first().copied(),
             Some((8, px(-40.), px(60.)))
         );
+    }
+
+    #[gpui::test]
+    fn test_uniform_height_hint_survives_first_layout_and_width_change(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // 20 rows of 50px in a 200px viewport. Rows below the viewport are not
+        // measured, so only the uniform hint gives them height.
+        let state =
+            ListState::new(20, crate::ListAlignment::Top, px(0.)).with_uniform_item_height(px(50.));
+        let view = cx.update(|_, cx| {
+            cx.new(|_| TestView {
+                state: state.clone(),
+                padding: [0.; 2],
+                render_item: Rc::new(|_: usize| div().h(px(50.)).w_full().into_any()),
+            })
+        });
+
+        // The first layout has no previous width, and the second frame changes it.
+        for width in [100., 120.] {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, _| {
+                view.clone().into_any_element()
+            });
+            assert_eq!(state.max_offset_for_scrollbar().y, px(800.));
+            assert_eq!(state.is_scrolled_to_end(), Some(false));
+        }
+    }
+
+    #[gpui::test]
+    fn test_uniform_height_hint_covers_spliced_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let row = |_: usize| div().h(px(50.)).w_full().into_any();
+
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        draw_list(&state, 200., row, cx);
+        state.reset_with_uniform_height(20, px(50.));
+        state.scroll_to(list_offset(16, 0.));
+        draw_list(&state, 200., row, cx);
+        assert_eq!(state.max_offset_for_scrollbar().y, px(800.));
+        assert_eq!(state.is_scrolled_to_end(), Some(true));
+
+        // A page of 20 rows lands after the last row. Its rows take the uniform
+        // hint, so the scroll range grows and the list is no longer at its end.
+        state.splice(20..20, 20);
+        draw_list(&state, 200., row, cx);
+        assert_eq!(state.max_offset_for_scrollbar().y, px(1800.));
+        assert_eq!(state.is_scrolled_to_end(), Some(false));
     }
 
     #[gpui::test]
