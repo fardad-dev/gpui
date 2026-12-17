@@ -120,7 +120,7 @@ impl OngoingScroll {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GestureTuning {
     /// Distance a touch may travel before it stops being a potential tap and
-    /// becomes a pan/drag.
+    /// becomes a pan/drag. A pan's first scroll step holds this distance back.
     pub touch_slop: Pixels,
     /// Maximum interval between taps for them to accumulate a tap count.
     pub multi_tap_interval: Duration,
