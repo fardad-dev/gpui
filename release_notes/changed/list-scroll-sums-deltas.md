@@ -1,0 +1,1 @@
+gpui: Scroll deltas that reach a list between paints now add up. Opposite directions cancel, and Pixels and Lines deltas combine, with a line counting 20 px. Before, the last delta won when directions or units differed.

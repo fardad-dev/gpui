@@ -2210,6 +2210,54 @@ mod test {
     }
 
     #[gpui::test]
+    fn test_pixel_and_line_deltas_before_paint_add_up(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // Overdraw measures every item, so the scroll limit is the full 200 px.
+        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
+
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+
+        // A pixel delta and a line delta reach the list before the next paint. A
+        // line is 20 px, so the list must move 30 px and then 20 px: 50 px in all.
+        for delta in [
+            ScrollDelta::Pixels(point(px(0.), px(-30.))),
+            ScrollDelta::Lines(point(0., -1.)),
+        ] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta,
+                ..Default::default()
+            });
+        }
+        let offset = state.logical_scroll_top();
+        assert_eq!(offset.item_ix, 2);
+        assert_eq!(offset.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn test_opposite_deltas_before_paint_cancel(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // Overdraw measures every item, so the scroll limit is the full 200 px.
+        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
+
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+
+        // A move of 30 px in one direction and then 10 px in the other reach the
+        // list before the next paint. The net move is 20 px, one item. The 10 px
+        // move back must not drop the 30 px move.
+        for dy in [-30., 10.] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+        }
+        let offset = state.logical_scroll_top();
+        assert_eq!(offset.item_ix, 1);
+        assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
     fn test_child_scroll_handler_can_stop_list_scroll(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
 
