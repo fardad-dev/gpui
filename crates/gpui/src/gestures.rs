@@ -1100,12 +1100,14 @@ impl VelocityTracker {
             return point(endpoint_estimate(&horizontal), endpoint_estimate(&vertical));
         }
         point(
-            quadratic_velocity_at_newest(&times_seconds, &horizontal).map_or_else(
-                || endpoint_estimate(&horizontal),
-                |velocity| velocity as f32,
+            release_velocity(
+                endpoint_estimate(&horizontal),
+                quadratic_velocity_at_newest(&times_seconds, &horizontal),
             ),
-            quadratic_velocity_at_newest(&times_seconds, &vertical)
-                .map_or_else(|| endpoint_estimate(&vertical), |velocity| velocity as f32),
+            release_velocity(
+                endpoint_estimate(&vertical),
+                quadratic_velocity_at_newest(&times_seconds, &vertical),
+            ),
         )
     }
 }
@@ -1140,6 +1142,34 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
         - sum_v * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
         + sum_t2 * (sum_t1 * sum_vt2 - sum_vt * sum_t2);
     Some(linear_determinant / determinant)
+}
+
+/// The speed a touch is released with along one axis, in pixels per second,
+/// from two estimates [`VelocityTracker::velocity`] makes over its trailing
+/// window: `endpoint`, the window's average speed, and `fitted`, the speed at
+/// the newest sample from [`quadratic_velocity_at_newest`] (`None` when the
+/// samples are too degenerate to fit).
+///
+/// The fit can come out tiny, or pointing the other way, when the newest
+/// sample sits behind the trend: a last report extrapolated past the finger,
+/// then the real position. The displacement over the window is the sturdier
+/// of the two, so when they disagree in sign the fit is not trusted and the
+/// window's average is taken. When they agree, the larger speed is kept: a
+/// flick that accelerated keeps its release speed, and one that slowed at the
+/// very end keeps the speed it had over the window. A slow drag leaves both
+/// small and still does not fling.
+fn release_velocity(endpoint: f32, fitted: Option<f64>) -> f32 {
+    let Some(fitted) = fitted.map(|fitted| fitted as f32) else {
+        return endpoint;
+    };
+    // No displacement over the window to check the fit against.
+    if endpoint == 0. {
+        return fitted;
+    }
+    if fitted.signum() != endpoint.signum() {
+        return endpoint;
+    }
+    endpoint.signum() * fitted.abs().max(endpoint.abs())
 }
 
 #[cfg(test)]
@@ -2373,6 +2403,73 @@ mod tests {
             (momentum.speed - 1000.).abs() < 10.,
             "expected ≈1000 px/s, got {} px/s",
             momentum.speed
+        );
+    }
+
+    #[test]
+    fn release_velocity_without_a_fit_is_the_endpoint() {
+        assert_eq!(release_velocity(120., None), 120.);
+        assert_eq!(release_velocity(-120., None), -120.);
+    }
+
+    #[test]
+    fn release_velocity_without_an_endpoint_is_the_fit() {
+        assert_eq!(release_velocity(0., Some(80.)), 80.);
+        assert_eq!(release_velocity(0., Some(-80.)), -80.);
+    }
+
+    #[test]
+    fn release_velocity_trusts_the_endpoint_when_the_fit_points_the_other_way() {
+        assert_eq!(release_velocity(100., Some(-300.)), 100.);
+        assert_eq!(release_velocity(-100., Some(300.)), -100.);
+    }
+
+    #[test]
+    fn release_velocity_keeps_the_larger_speed_when_both_agree() {
+        assert_eq!(release_velocity(100., Some(300.)), 300.);
+        assert_eq!(release_velocity(300., Some(100.)), 300.);
+        assert_eq!(release_velocity(-100., Some(-300.)), -300.);
+        assert_eq!(release_velocity(-300., Some(-100.)), -300.);
+    }
+
+    #[test]
+    fn a_drag_that_ends_in_held_samples_does_not_fling_backwards() {
+        // A slow drag up at 37 px every 16.7 ms, then two reports held at the
+        // last position before the lift, as a resampler repeating a frame
+        // leaves them. A quadratic fit through that ramp-then-plateau peaks
+        // before the newest sample, so its slope there points back down the
+        // drag, while the window's average still points up it. The release
+        // must not fling back the way the finger came.
+        let start = Instant::now();
+        let sampled = |step: u64| start + Duration::from_micros(16_700 * step);
+        // The finger moves up for eight steps, then holds still.
+        let finger_y = |step: u64| -37. * step.min(8) as f32;
+        let event = |phase, step: u64, timestamp: Instant| TouchEvent {
+            timestamp: Some(timestamp),
+            ..touch_event(TouchId(1), phase, 50., finger_y(step))
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0, sampled(0)), sampled(0));
+        for step in 1..=10 {
+            recognizer.handle_event_at(
+                &event(TouchPhase::Moved, step, sampled(step)),
+                sampled(step) + Duration::from_millis(1),
+            );
+        }
+        recognizer.handle_event_at(
+            &event(
+                TouchPhase::Ended,
+                10,
+                sampled(10) + Duration::from_millis(1),
+            ),
+            sampled(10) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref();
+        assert!(
+            momentum.is_none_or(|momentum| momentum.direction.y < 0.),
+            "the release flung back against the drag: {:?}",
+            momentum.map(|momentum| momentum.direction)
         );
     }
 

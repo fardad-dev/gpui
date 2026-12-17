@@ -1,0 +1,1 @@
+gpui: A touch release flings with the window's average speed when the quadratic fit points the other way, and with the larger of the two when they agree, so a drag that ends with held samples no longer flings backwards.
