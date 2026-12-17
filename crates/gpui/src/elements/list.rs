@@ -73,7 +73,7 @@ struct StateInner {
     follow_state: FollowState,
     /// The uniform height that `with_uniform_item_height` or `reset_with_uniform_height`
     /// gave the items. Rows spliced in later and rows a width change forgets get it again,
-    /// until a new hint replaces it.
+    /// until a new hint replaces it or a reset without a height clears it.
     item_height_hint: Option<Pixels>,
 }
 
@@ -379,7 +379,6 @@ impl ListState {
     /// uniform height hint so the scrollbar thumb is correctly sized from the first
     /// frame even for off-screen items.
     pub fn reset_with_uniform_height(&self, element_count: usize, height: Pixels) {
-        self.0.borrow_mut().item_height_hint = Some(height);
         self.reset_with_size_hint(element_count, Some(size(px(0.), height)));
     }
 
@@ -389,6 +388,7 @@ impl ListState {
         state.measuring_behavior.reset();
         state.set_scroll_anchor(None);
         state.scrollbar_drag_start_height = None;
+        state.item_height_hint = size_hint.map(|hint| hint.height);
         state.items = Self::unmeasured_items(count, size_hint);
     }
 
@@ -3059,6 +3059,42 @@ mod test {
         draw_list(&state, 200., row, cx);
         assert_eq!(state.max_offset_for_scrollbar().y, px(1800.));
         assert_eq!(state.is_scrolled_to_end(), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_reset_without_height_clears_the_uniform_hint(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // 20 rows of 50px in a 200px viewport. Rows below the viewport take their
+        // height only from the uniform hint.
+        let state =
+            ListState::new(20, crate::ListAlignment::Top, px(0.)).with_uniform_item_height(px(50.));
+        let view = cx.update(|_, cx| {
+            cx.new(|_| TestView {
+                state: state.clone(),
+                padding: [0.; 2],
+                render_item: Rc::new(|_: usize| div().h(px(50.)).w_full().into_any()),
+            })
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(800.));
+
+        // A reset without a height clears the hint. After a width change the 10
+        // rows take no height from it, so only the rows in the viewport count.
+        state.reset(10);
+        cx.draw(point(px(0.), px(0.)), size(px(120.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(0.));
+
+        // A page of 10 rows spliced after the last row takes no hint either.
+        state.splice(10..10, 10);
+        cx.draw(point(px(0.), px(0.)), size(px(120.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(0.));
     }
 
     #[gpui::test]
