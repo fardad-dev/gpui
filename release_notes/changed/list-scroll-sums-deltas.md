@@ -1,1 +1,2 @@
-gpui: Scroll deltas that reach a list between paints now add up. Opposite directions cancel, and Pixels and Lines deltas combine, with a line counting 20 px. Before, the last delta won when directions or units differed.
+gpui: Lists now apply each scroll event in order, even when direction or units change between paints. Reversing at an edge moves the list immediately. A line still counts as 20 px.
+`ScrollDelta::coalesce` is deprecated. Use `delta.pixel_delta(line_height)` and clamp the scroll position after each event instead.

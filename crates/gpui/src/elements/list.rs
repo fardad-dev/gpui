@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
+    size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -885,33 +885,32 @@ impl StateInner {
 
     fn scroll(
         &mut self,
-        scroll_top: &ListOffset,
+        scroll_top: &mut ListOffset,
         height: Pixels,
-        delta: Point<Pixels>,
+        delta: Pixels,
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
     ) {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
-        if self.reset || delta.y == px(0.) {
+        if self.reset || delta == px(0.) {
             return;
         }
 
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
-            .max(px(0.))
-            .min(scroll_max);
+        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
+        *scroll_top = self.list_offset_at_y(new_scroll_top);
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
-            self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
+            self.set_scroll_anchor(Some(*scroll_top));
         }
 
-        if delta.y > px(0.) {
+        if delta > px(0.) {
             self.follow_state.stop_following();
         }
 
@@ -1662,16 +1661,14 @@ impl Element for List {
         // div-based scroll containers.
         let list_state = self.state.clone();
         let height = bounds.size.height;
-        let scroll_top = prepaint.layout.scroll_top;
+        let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        let mut accumulated_scroll_delta = Point::<Pixels>::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulate_scroll(accumulated_scroll_delta, event.delta);
                 list_state.0.borrow_mut().scroll(
-                    &scroll_top,
+                    &mut scroll_top,
                     height,
-                    accumulated_scroll_delta,
+                    event.delta.pixel_delta(px(20.)).y,
                     current_view,
                     window,
                     cx,
@@ -1691,14 +1688,6 @@ impl Element for List {
 /// room for earlier rows; positive values consume at most the top padding.
 fn reveal_offset(item_height: Pixels, viewport_height: Pixels, padding: &Edges<Pixels>) -> Pixels {
     (padding.top + item_height + padding.bottom - viewport_height).min(padding.top)
-}
-
-/// Adds a scroll event's delta to the scroll since the list's last paint.
-/// This is a plain sum: `ScrollDelta::coalesce` restarts at a zero-distance
-/// event, which a touch release sends, and drops the distance before it.
-/// Lines convert at `px(20.)` each.
-fn accumulate_scroll(scroll: Point<Pixels>, delta: ScrollDelta) -> Point<Pixels> {
-    scroll + delta.pixel_delta(px(20.))
 }
 
 fn content_insets(style: &Style, size: Size<Pixels>, rem_size: Pixels) -> Edges<Pixels> {
@@ -2176,75 +2165,45 @@ mod test {
     }
 
     #[gpui::test]
-    fn test_scroll_deltas_before_paint_add_up_across_zero_distance(cx: &mut TestAppContext) {
+    fn test_list_applies_scroll_events_in_order_between_paints(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        // Overdraw measures every item, so the scroll limit is the full 200 px.
         let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
+        let pixels = |dy| ScrollDelta::Pixels(point(px(0.), px(dy)));
 
-        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
-
-        // A drag's last moves, its release (a zero-distance event) and the first
-        // step of a fling reach the list before the next paint. The list must move
-        // by all of them: 60 px, which is three 20 px items.
-        for dy in [-30., -20., 0., -10.] {
-            cx.simulate_event(ScrollEvent {
-                position: point(px(1.), px(1.)),
-                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
-                ..Default::default()
-            });
-        }
-        let offset = state.logical_scroll_top();
-        assert_eq!(offset.item_ix, 3);
-        assert_eq!(offset.offset_in_item, px(0.));
-
-        // A new paint starts a new sum, from the position it painted at.
-        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
-        cx.simulate_event(ScrollEvent {
-            position: point(px(1.), px(1.)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
-            ..Default::default()
-        });
-        let offset = state.logical_scroll_top();
-        assert_eq!(offset.item_ix, 4);
-        assert_eq!(offset.offset_in_item, px(0.));
-    }
-
-    #[gpui::test]
-    fn test_pixel_and_line_deltas_before_paint_add_up(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        // Overdraw measures every item, so the scroll limit is the full 200 px.
-        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
-
-        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
-
-        // A pixel delta and a line delta reach the list before the next paint. A
-        // line is 20 px, so the list must move 30 px and then 20 px: 50 px in all.
-        for delta in [
-            ScrollDelta::Pixels(point(px(0.), px(-30.))),
-            ScrollDelta::Lines(point(0., -1.)),
+        for frame in [
+            [
+                (pixels(-30.), 30.),
+                (pixels(-20.), 50.),
+                (pixels(0.), 50.),
+                (pixels(-10.), 60.),
+            ],
+            [
+                (pixels(-10.), 70.),
+                (ScrollDelta::Lines(point(0., -1.)), 90.),
+                (pixels(10.), 80.),
+                (pixels(20.), 60.),
+            ],
         ] {
-            cx.simulate_event(ScrollEvent {
-                position: point(px(1.), px(1.)),
-                delta,
-                ..Default::default()
-            });
+            draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+            for (delta, expected_top) in frame {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(1.), px(1.)),
+                    delta,
+                    ..Default::default()
+                });
+                assert_eq!(-state.scroll_px_offset_for_scrollbar().y, px(expected_top));
+            }
         }
-        let offset = state.logical_scroll_top();
-        assert_eq!(offset.item_ix, 2);
-        assert_eq!(offset.offset_in_item, px(10.));
     }
 
     #[gpui::test]
-    fn test_opposite_deltas_before_paint_cancel(cx: &mut TestAppContext) {
+    fn test_reversing_at_bottom_before_paint_stops_following(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        // Overdraw measures every item, so the scroll limit is the full 200 px.
-        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
-
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(200.));
+        state.set_follow_mode(FollowMode::Tail);
         draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+        assert!(state.is_following_tail());
 
-        // A move of 30 px in one direction and then 10 px in the other reach the
-        // list before the next paint. The net move is 20 px, one item. The 10 px
-        // move back must not drop the 30 px move.
         for dy in [-30., 10.] {
             cx.simulate_event(ScrollEvent {
                 position: point(px(1.), px(1.)),
@@ -2252,9 +2211,10 @@ mod test {
                 ..Default::default()
             });
         }
+        assert!(!state.is_following_tail());
         let offset = state.logical_scroll_top();
-        assert_eq!(offset.item_ix, 1);
-        assert_eq!(offset.offset_in_item, px(0.));
+        assert_eq!(offset.item_ix, 4);
+        assert_eq!(offset.offset_in_item, px(10.));
     }
 
     #[gpui::test]
