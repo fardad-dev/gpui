@@ -7,6 +7,7 @@ on:
       linux: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
+      android: { type: boolean, default: false }
       freebsd: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
@@ -222,3 +223,66 @@ jobs:
           name: gpui-ios-simulator-diagnostics
           retention-days: 7
           path: target/ci-ios/
+
+  android-emulator:
+    if: inputs.android
+    name: Android emulator app and unit tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+        with: *cache
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install the emulator and the x86_64 system image
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --licenses <<< "$(printf 'y\n%.0s' {1..50})" > /dev/null
+          "$sdkmanager" --install emulator 'system-images;android-35;google_apis;x86_64'
+      - name: Prepare Rust and cargo-ndk for x86_64
+        run: |
+          rustup target add x86_64-linux-android
+          # Outside the checkout, so the CI Cargo settings and the pinned toolchain do not apply.
+          (cd "$RUNNER_TEMP" && cargo install cargo-ndk --version 4.1.2 --locked)
+      - name: Start the emulator and wait for it to boot
+        env:
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          mkdir -p target/ci-android
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          "$avdmanager" create avd -n ci -k 'system-images;android-35;google_apis;x86_64' -d pixel_6 <<< no
+          "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -gpu swiftshader_indirect -no-snapshot -no-audio \
+            > target/ci-android/emulator.log 2>&1 &
+          emulator_pid=$!
+          deadline=$((SECONDS + 900))
+          until [[ "$(adb -s "$ANDROID_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo '::error::The emulator exited before it finished booting' >&2
+              exit 1
+            fi
+            if (( SECONDS >= deadline )); then
+              echo '::error::The emulator did not finish booting within 15 minutes' >&2
+              exit 1
+            fi
+            sleep 5
+          done
+      - name: Launch the example and run unit tests on the emulator
+        env:
+          ANDROID_ABI: x86_64
+          ANDROID_SERIAL: emulator-5554
+        run: bash .github/scripts/android-emulator-smoke.sh
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpui-android-emulator-diagnostics
+          retention-days: 7
+          path: target/ci-android/
