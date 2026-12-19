@@ -11,6 +11,7 @@ mod jni;
 mod keymap;
 mod mailbox;
 mod platform;
+mod text_input;
 mod window;
 
 pub use application::init;

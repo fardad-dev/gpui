@@ -8,6 +8,7 @@
 use super::{
     CallbackSlot, events, insets, jni,
     platform::AndroidPlatformState,
+    text_input,
     window::{AndroidWindowState, KeyOutcome},
 };
 use android_activity::{
@@ -142,6 +143,7 @@ pub(super) fn run(platform: &Rc<AndroidPlatformState>, on_finish_launching: Box<
         });
         drain_insets(platform);
         drain_input(platform);
+        drain_text_input(platform);
         launch_when_surface_exists(platform);
         platform.dispatcher.flush_main_thread_tasks();
         pump_frames(platform);
@@ -234,6 +236,12 @@ fn drain_input(platform: &Rc<AndroidPlatformState>) {
         Ok(mut events) => while events.next(|event| handle_input(platform, event)) {},
         Err(error) => log::debug!("no input queue to read: {error:?}"),
     }
+}
+
+/// Applies the soft keyboard's queued edits to the window, and pushes the field's
+/// state back to the keyboard. Runs after the input events, where GPUI may run.
+fn drain_text_input(platform: &AndroidPlatformState) {
+    text_input::drain(platform.window().as_deref());
 }
 
 fn handle_input(platform: &Rc<AndroidPlatformState>, event: &InputEvent) -> InputStatus {
