@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Android example, installs it on a running emulator, checks that it
-# stays up, and runs the crate's unit tests on the emulator. Run it from the
-# repository root with the emulator already booted.
+# stays up and that its window draws, and runs the crate's unit tests on the
+# emulator. Run it from the repository root with the emulator already booted.
 #
 # Environment:
 #   ANDROID_SERIAL  the emulator's serial, such as emulator-5554 (required). It
@@ -66,7 +66,9 @@ device_abi="$(adb_device shell getprop ro.product.cpu.abi | tr -d '\r')"
 [[ "$device_abi" == "$abi" ]] \
     || fail "$serial runs $device_abi, but ANDROID_ABI is $abi"
 
-# Release: the emulator's Vulkan driver crashes on the debug object names wgpu sets in debug builds.
+# The example is built in release: the emulator's Vulkan driver crashes on the
+# debug object names that wgpu sets in debug builds. The unit tests stay debug,
+# because they create no GPU device and never reach that driver.
 ANDROID_ABI="$abi" bash "$example_directory/build-apk.sh" --release --locked
 apk="$target_dir/gpui-android-example/GPUIAndroidExample.apk"
 
@@ -77,6 +79,8 @@ grep -Fq Success <<< "$install_log" || fail "installing $apk on $serial failed"
 # A locked screen would hide the activity from the screenshot.
 adb_device shell input keyevent KEYCODE_WAKEUP > /dev/null 2>&1 || true
 adb_device shell wm dismiss-keyguard > /dev/null 2>&1 || true
+# Clears the log, so the window check below reads only this launch's lines.
+adb_device logcat -c > /dev/null 2>&1 || true
 launch_log="$(adb_device shell am start -W -n "$package/$activity" 2>&1 | tr -d '\r' || true)"
 echo "$launch_log"
 grep -Fq 'Status: ok' <<< "$launch_log" || fail "$package/$activity did not start"
@@ -94,6 +98,33 @@ if ! adb_device exec-out screencap -p > "$diagnostics/example.png"; then
     rm -f "$diagnostics/example.png"
     echo 'Could not capture screenshot' >&2
 fi
+
+# The process can stay up without a window, so the check waits for the line that
+# the backend logs once the window has presented its first frame. An error from
+# the example before that fails at once, and so does a window that never draws.
+window_line='the window presented its first frame'
+example_log() {
+    adb_device logcat -d -s gpui_android_example:V 2>/dev/null | tr -d '\r' || true
+}
+window_deadline=$((SECONDS + 60))
+while :; do
+    errors="$(adb_device logcat -d -s gpui_android_example:E 2>/dev/null | tr -d '\r' || true)"
+    if [[ -n "$errors" ]]; then
+        printf '%s\n' "$errors" >&2
+        fail "$package logged an error before its window drew (logcat above)"
+    fi
+    log="$(example_log)"
+    if grep -Fq "$window_line" <<< "$log"; then
+        echo "$package opened its window and drew a frame"
+        break
+    fi
+    [[ "$(app_pid)" == "$pid" ]] || fail "$package stopped before its window drew"
+    if (( SECONDS >= window_deadline )); then
+        printf '%s\n' "$log" >&2
+        fail "$package did not log '$window_line' within 60 s (logcat above)"
+    fi
+    sleep 2
+done
 
 # cargo-ndk is the only path that links the test binaries, because a plain cargo
 # with the environment from `cargo ndk-env` fails to link them. cargo-ndk
