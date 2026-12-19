@@ -6,11 +6,14 @@
 #   - Rust with the target: rustup target add aarch64-linux-android
 #   - cargo-ndk (cargo install cargo-ndk) and the Android NDK. cargo-ndk finds the
 #     NDK under $ANDROID_HOME/ndk, or uses ANDROID_NDK_HOME when it is set.
-#   - Android SDK build-tools (aapt2, zipalign, apksigner). The newest version
-#     under $ANDROID_HOME/build-tools is used.
+#   - Android SDK build-tools (aapt2, zipalign, apksigner, d8). The newest version
+#     under $ANDROID_HOME/build-tools is used. d8 needs build-tools 31 or later
+#     and is a script that runs java.
 #   - The platform android.jar for ANDROID_PLATFORM (default android-35).
-#   - A JDK on PATH for keytool (creates the debug keystore on the first run) and
-#     for apksigner.
+#   - A JDK 11 or later for javac, found under JAVA_HOME or on PATH. It also runs
+#     d8, keytool (creates the debug keystore on the first run) and apksigner.
+#     The activity's Java source, crates/gpui_platform_android/java, is compiled
+#     with `javac --release 11` and dexed with `d8 --min-api 26`.
 #   - ANDROID_HOME (also read as ANDROID_SDK_ROOT) defaults to
 #     $HOME/Library/Android/sdk on macOS and $HOME/Android/Sdk elsewhere.
 #
@@ -19,7 +22,8 @@
 #
 # Extra arguments are passed to `cargo ndk build`, for example --release.
 # The APK is written to <target>/gpui-android-example/GPUIAndroidExample.apk,
-# where <target> is CARGO_TARGET_DIR or the repository's target directory.
+# where <target> is CARGO_TARGET_DIR or the repository's target directory. It
+# holds the native library and classes.dex, which has dev.zed.gpui.GpuiActivity.
 
 set -euo pipefail
 
@@ -55,8 +59,17 @@ for tool in "$aapt2" "$zipalign" "$apksigner"; do
     [[ -x "$tool" ]] || fail "missing $tool"
 done
 
+d8="$build_tools/d8"
+[[ -x "$d8" ]] || fail "missing $d8 (build-tools 31 or later provide it)"
+
 android_jar="$android_home/platforms/$platform/android.jar"
 [[ -f "$android_jar" ]] || fail "missing $android_jar (set ANDROID_PLATFORM to an installed platform)"
+if [[ -n "${JAVA_HOME:-}" ]]; then
+    javac_tool="$JAVA_HOME/bin/javac"
+else
+    javac_tool="$(command -v javac || true)"
+fi
+[[ -n "$javac_tool" && -x "$javac_tool" ]] || fail "javac not found: set JAVA_HOME or put a JDK 11 or later on PATH"
 command -v keytool >/dev/null || fail "keytool is not on PATH; install a JDK"
 
 cd "$repository_root"
@@ -81,12 +94,21 @@ library="$target_directory/aarch64-linux-android/$profile/examples/libandroid_ex
 mkdir -p "$work_directory/lib/arm64-v8a"
 cp "$library" "$work_directory/lib/arm64-v8a/libandroid_example.so"
 
+# The activity class, compiled against the platform and dexed for API 26.
+classes_directory="$work_directory/classes"
+mkdir -p "$classes_directory"
+"$javac_tool" --release 11 -Xlint:all -classpath "$android_jar" -d "$classes_directory" \
+    "$repository_root/crates/gpui_platform_android/java/dev/zed/gpui/GpuiActivity.java"
+(cd "$classes_directory" && zip -q -X -r "$work_directory/classes.jar" dev)
+"$d8" --min-api 26 --lib "$android_jar" --output "$work_directory" "$work_directory/classes.jar"
+
 "$aapt2" link -o "$work_directory/base.apk" \
     --manifest "$example_directory/AndroidManifest.xml" \
     -I "$android_jar"
 
-# The library is stored uncompressed, so zipalign can page-align it.
-(cd "$work_directory" && zip -q -X -0 base.apk lib/arm64-v8a/libandroid_example.so)
+# The library is stored uncompressed, so zipalign can page-align it. classes.dex
+# is stored too, as aapt2 stores it in an APK.
+(cd "$work_directory" && zip -q -X -0 base.apk classes.dex lib/arm64-v8a/libandroid_example.so)
 "$zipalign" -f -p 4 "$work_directory/base.apk" "$work_directory/aligned.apk"
 
 if [[ ! -f "$keystore" ]]; then

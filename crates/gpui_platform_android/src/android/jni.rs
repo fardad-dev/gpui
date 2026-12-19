@@ -5,12 +5,28 @@
 //! pending, so the helpers describe it to logcat and clear it before the error
 //! is returned.
 
-use super::application;
+use super::{
+    application,
+    insets::{self, RawInsets},
+};
+use android_activity::AndroidApp;
 use anyhow::{Context as _, Result};
 use jni::{
-    Env, JavaVM, jni_sig, jni_str,
-    objects::{JObject, JString, JValue},
+    Env, EnvUnowned, JavaVM, NativeMethod,
+    errors::ThrowRuntimeExAndDefault,
+    jni_sig, jni_str,
+    objects::{JClass, JIntArray, JObject, JString, JValue},
+    strings::JNIStr,
 };
+use std::{
+    ffi::c_void,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Whether the activity declares the natives of `GpuiActivity`. Set by
+/// [`register_activity_natives`]. The calls to the activity do nothing without
+/// them, so a plain `NativeActivity` runs without insets and a keyboard.
+static ACTIVITY_HAS_NATIVES: AtomicBool = AtomicBool::new(false);
 
 /// Runs `f` on the calling thread with an attached JNI environment and the
 /// activity object.
@@ -67,6 +83,112 @@ pub(super) fn key_unicode_char(key_code: i32, action: i32, meta_state: i32) -> u
 pub(super) fn java_string(env: &mut Env<'_>, value: JObject<'_>) -> jni::errors::Result<String> {
     let string = env.cast_local::<JString>(value)?;
     Ok(String::from(string.mutf8_chars(env)?))
+}
+
+/// The binary name of the activity class that declares the natives.
+const GPUI_ACTIVITY_CLASS: &str = "dev.zed.gpui.GpuiActivity";
+
+/// Registers the natives of `GpuiActivity`, then asks the activity for the
+/// current insets. Logs one warning and returns when the activity is not a
+/// `GpuiActivity` and has no superclass that is one.
+///
+/// `RegisterNatives` finds only the methods that a class declares itself. The
+/// search therefore starts at the activity's class and climbs the superclasses
+/// to the first one named `GpuiActivity`, which declares the natives. A subclass
+/// of `GpuiActivity` needs no declarations of its own, and no `Java_*` symbol is
+/// exported. The classes above it are not asked to register, so the failed
+/// lookups that ART logs in full are never made.
+pub(super) fn register_activity_natives(app: &AndroidApp) {
+    let registered = with_activity(|env, activity| {
+        let mut class = env.get_object_class(activity)?;
+        loop {
+            if class_name(env, &class)? == GPUI_ACTIVITY_CLASS {
+                // SAFETY: `native_insets` has the parameters of a static native
+                // method that takes one `int[]` and returns nothing, which is the
+                // signature `([I)V` of `GpuiActivity.nativeInsets`.
+                let method = unsafe {
+                    NativeMethod::from_raw_parts(
+                        jni_str!("nativeInsets"),
+                        jni_str!("([I)V"),
+                        native_insets as *const () as *mut c_void,
+                    )
+                };
+                // SAFETY: the function pointer matches the signature, as above.
+                unsafe { env.register_native_methods(&class, &[method]) }?;
+                return Ok(true);
+            }
+            match env.get_superclass(&class)? {
+                Some(superclass) => class = superclass,
+                None => return Ok(false),
+            }
+        }
+    });
+    let has_natives = matches!(registered, Ok(true));
+    ACTIVITY_HAS_NATIVES.store(has_natives, Ordering::Release);
+    if !has_natives {
+        log::warn!(
+            "the activity declares no GpuiActivity natives: the insets and the soft keyboard are unavailable. Name dev.zed.gpui.GpuiActivity as the activity, or subclass it."
+        );
+        return;
+    }
+    insets::INBOX.set_waker(app.create_waker());
+    // Insets reported before the registration were dropped, so ask again.
+    call_activity(jni_str!("refreshInsets"));
+}
+
+/// The binary name of a class, as `Class.getName` returns it.
+fn class_name(env: &mut Env<'_>, class: &JClass<'_>) -> jni::errors::Result<String> {
+    let name = env
+        .call_method(
+            class,
+            jni_str!("getName"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    java_string(env, name)
+}
+
+/// `GpuiActivity.nativeInsets`. Runs on the Java UI thread, so it only posts the
+/// insets and wakes the main loop, which applies them.
+extern "system" fn native_insets<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _activity: JClass<'local>,
+    array: JIntArray<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let mut values = [0; 12];
+            array.get_region(env, 0, &mut values)?;
+            insets::INBOX.post(RawInsets::from_values(values));
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// Shows the soft keyboard through the activity. Does nothing when the activity
+/// has no natives.
+pub(super) fn show_soft_keyboard() {
+    call_activity(jni_str!("showSoftKeyboard"));
+}
+
+/// Hides the soft keyboard through the activity. Does nothing when the activity
+/// has no natives.
+pub(super) fn hide_soft_keyboard() {
+    call_activity(jni_str!("hideSoftKeyboard"));
+}
+
+/// Calls a method of the activity that takes no arguments and returns nothing.
+/// The Java side runs the work on its UI thread.
+fn call_activity(method: &JNIStr) {
+    if !ACTIVITY_HAS_NATIVES.load(Ordering::Acquire) {
+        return;
+    }
+    let called =
+        with_activity(|env, activity| env.call_method(activity, method, jni_sig!("()V"), &[])?.v());
+    if let Err(error) = called {
+        log::warn!("failed to call the activity: {error:#}");
+    }
 }
 
 /// Describes a pending Java exception to logcat and clears it.

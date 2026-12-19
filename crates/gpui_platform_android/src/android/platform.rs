@@ -9,7 +9,8 @@ use super::{
     dispatcher::AndroidDispatcher,
     display::AndroidDisplay,
     fonts,
-    jni::{java_string, with_activity},
+    insets::RawInsets,
+    jni::{java_string, register_activity_natives, with_activity},
     keymap::AndroidKeyboardLayout,
     window::{AndroidWindow, AndroidWindowState},
 };
@@ -29,7 +30,7 @@ use jni::{
     strings::JNIStr,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -59,11 +60,16 @@ pub(super) struct AndroidPlatformState {
     gpu_context: GpuContext,
     /// The activity's one window, while GPUI holds it.
     window: RefCell<Weak<AndroidWindowState>>,
+    /// The latest insets the activity reported. A window opened later starts
+    /// with them.
+    pub(super) insets: Cell<RawInsets>,
 }
 
 impl AndroidPlatform {
-    /// Creates the platform on the thread that owns the app's looper.
+    /// Creates the platform on the thread that owns the app's looper. Also
+    /// registers the activity's natives, which the insets and the keyboard use.
     pub(super) fn new(app: AndroidApp) -> Self {
+        register_activity_natives(&app);
         let dispatcher = Arc::new(AndroidDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         Self(Rc::new(AndroidPlatformState {
@@ -75,6 +81,7 @@ impl AndroidPlatform {
             displays_changed: CallbackSlot::default(),
             gpu_context: Rc::new(RefCell::new(None)),
             window: RefCell::new(Weak::new()),
+            insets: Cell::new(RawInsets::default()),
         }))
     }
 
@@ -103,7 +110,12 @@ impl AndroidPlatformState {
             .app
             .native_window()
             .context("the activity has no window surface yet")?;
-        let window = AndroidWindow::new(handle, native_window, self.gpu_context.clone())?;
+        let window = AndroidWindow::new(
+            handle,
+            native_window,
+            self.gpu_context.clone(),
+            self.insets.get(),
+        )?;
         *self.window.borrow_mut() = Rc::downgrade(&window.state);
         Ok(Box::new(window))
     }

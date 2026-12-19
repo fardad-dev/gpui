@@ -6,8 +6,10 @@ mod dispatcher;
 mod display;
 mod events;
 mod fonts;
+mod insets;
 mod jni;
 mod keymap;
+mod mailbox;
 mod platform;
 mod window;
 
