@@ -259,17 +259,39 @@ impl KeyPresses {
     }
 }
 
-/// Whether the back action takes a key-down. The action takes the first Back
-/// down while it is available, and the repeats of a Back press it took. The
-/// other downs go to GPUI.
-pub(super) fn back_action_takes(
-    key_code: i32,
+/// What the system Back key does with one key event. Back never reaches GPUI
+/// as a key: the app's back action takes the press, or the system keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackStep {
+    /// The back action takes the key-down. Its key-up runs the action.
+    Take,
+    /// The key-up of a press that the back action took: the action runs.
+    Run,
+    /// The system handles the key event.
+    System,
+}
+
+/// The step for one event of the Back key. `available` is whether the app's
+/// back action is enabled and has a handler. `held_by` is who took the press
+/// in progress, if anyone did.
+///
+/// A first down (repeat count 0) starts a press, so only `available` decides
+/// it. The repeats of a press the action took stay with the action. The
+/// key-up of such a press runs the action. Everything else goes to the system.
+pub(super) fn back_step(
+    action: i32,
     repeat_count: i32,
     available: bool,
     held_by: Option<Consumer>,
-) -> bool {
-    key_code == keymap::AKEYCODE_BACK
-        && (held_by == Some(Consumer::BackAction) || (repeat_count == 0 && available))
+) -> BackStep {
+    match action {
+        AKEY_EVENT_ACTION_DOWN if repeat_count == 0 && available => BackStep::Take,
+        AKEY_EVENT_ACTION_DOWN if repeat_count > 0 && held_by == Some(Consumer::BackAction) => {
+            BackStep::Take
+        }
+        AKEY_EVENT_ACTION_UP if held_by == Some(Consumer::BackAction) => BackStep::Run,
+        _ => BackStep::System,
+    }
 }
 
 /// Whether GPUI handled an input, from what its dispatch returned: a handler
@@ -611,21 +633,61 @@ mod tests {
     }
 
     #[test]
-    fn back_falls_through_only_when_gpui_ignores_it() {
+    fn back_is_taken_by_the_back_action_when_it_is_available() {
         let back = keymap::AKEYCODE_BACK;
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_DOWN, 0, true, None),
+            BackStep::Take
+        );
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_UP, 0, true, Some(Consumer::BackAction)),
+            BackStep::Run
+        );
+
         let mut presses = KeyPresses::default();
+        assert!(!presses.press(back, Some(Consumer::BackAction)));
+        assert_eq!(presses.release(back), Some(Consumer::BackAction));
+    }
 
-        // Nothing took Back: both halves fall through.
-        assert!(presses.press(back, None));
-        assert_eq!(presses.release(back), None);
+    #[test]
+    fn back_goes_to_the_system_when_the_back_action_is_unavailable() {
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_DOWN, 0, false, None),
+            BackStep::System
+        );
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_UP, 0, false, None),
+            BackStep::System
+        );
+        // A press that the action did not take is released to the system too.
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_UP, 0, true, None),
+            BackStep::System
+        );
+    }
 
-        // GPUI took the key-down: its key-up stays with GPUI as well.
-        assert!(!presses.press(back, Some(Consumer::Gpui)));
-        assert_eq!(presses.release(back), Some(Consumer::Gpui));
+    #[test]
+    fn repeats_follow_the_press_they_repeat() {
+        // Repeats of a taken press stay with the action, even if it became unavailable.
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_DOWN, 3, false, Some(Consumer::BackAction)),
+            BackStep::Take
+        );
+        // A repeat of a press that the system keeps is the system's.
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_DOWN, 1, true, None),
+            BackStep::System
+        );
+    }
 
-        // A taken press does not leak into the next one.
-        assert!(presses.press(back, None));
-        assert_eq!(presses.release(back), None);
+    #[test]
+    fn a_first_down_is_decided_by_availability_alone() {
+        // A press record left by a key-up that never arrived must not
+        // keep a new press with the action.
+        assert_eq!(
+            back_step(AKEY_EVENT_ACTION_DOWN, 0, false, Some(Consumer::BackAction)),
+            BackStep::System
+        );
     }
 
     #[test]
@@ -658,27 +720,6 @@ mod tests {
         assert_eq!(presses.held_by(back), Some(Consumer::BackAction));
         assert_eq!(presses.release(back), Some(Consumer::BackAction));
         assert_eq!(presses.held_by(back), None);
-    }
-
-    #[test]
-    fn back_action_takes_the_first_back_down_while_available() {
-        let back = keymap::AKEYCODE_BACK;
-        // The first down while the action is available.
-        assert!(back_action_takes(back, 0, true, None));
-        // Not while it is unavailable: the key goes to GPUI.
-        assert!(!back_action_takes(back, 0, false, None));
-        // The repeats of a press the action took.
-        assert!(back_action_takes(
-            back,
-            1,
-            false,
-            Some(Consumer::BackAction)
-        ));
-        // A repeat of a press nobody took is not the action's.
-        assert!(!back_action_takes(back, 1, true, None));
-        assert!(!back_action_takes(back, 1, true, Some(Consumer::Gpui)));
-        // Other keys never go to the action.
-        assert!(!back_action_takes(keymap::AKEYCODE_ENTER, 0, true, None));
     }
 
     #[test]

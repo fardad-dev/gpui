@@ -8,8 +8,9 @@
 use super::{
     CallbackSlot,
     display::{self, AndroidDisplay},
-    events::{self, Clock, Consumer, Key, KeyPresses, Motion, Touches},
-    keymap, platform,
+    events::{self, BackStep, Clock, Consumer, Key, KeyPresses, Motion, Touches},
+    insets::{self, RawInsets},
+    jni, keymap, platform,
 };
 use anyhow::{Context as _, Result};
 use futures::channel::oneshot;
@@ -18,7 +19,8 @@ use gpui::{
     DrawOutcome, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowVisibility, size,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowVisibility,
+    size,
 };
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use ndk::native_window::NativeWindow;
@@ -76,7 +78,10 @@ pub(super) struct AndroidWindowState {
     visibility_callback: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
     resize_callback: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
     appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
+    insets_changed_callback: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
     close_callback: CallbackSlot<Box<dyn FnOnce()>>,
+    /// The insets the activity reported, in physical pixels.
+    insets: Cell<RawInsets>,
     /// The touches in progress, with the GPUI ids they were sent under.
     touches: RefCell<Touches>,
     /// The key presses in progress, and who took each one.
@@ -110,6 +115,7 @@ impl AndroidWindow {
         handle: AnyWindowHandle,
         native_window: NativeWindow,
         gpu_context: GpuContext,
+        insets: RawInsets,
     ) -> Result<Self> {
         let physical_size = physical_size(&native_window);
         let renderer = WgpuRenderer::new(
@@ -137,6 +143,8 @@ impl AndroidWindow {
             visibility_callback: CallbackSlot::default(),
             resize_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
+            insets_changed_callback: CallbackSlot::default(),
+            insets: Cell::new(insets),
             close_callback: CallbackSlot::default(),
             touches: RefCell::new(Touches::default()),
             presses: RefCell::new(KeyPresses::default()),
@@ -242,6 +250,23 @@ impl AndroidWindowState {
         self.appearance_changed_callback.with(|callback| callback());
     }
 
+    /// Stores the insets that the activity reported. A change tells GPUI and
+    /// asks for a frame. The main loop calls it outside GPUI's callbacks.
+    pub(super) fn set_insets(&self, raw: RawInsets) {
+        if self.insets.replace(raw) == raw {
+            return;
+        }
+        self.force_next_frame.set(true);
+        let logical = self.logical_insets();
+        self.insets_changed_callback
+            .with(|callback| callback(logical));
+    }
+
+    /// The insets in logical pixels, at the window's current scale.
+    fn logical_insets(&self) -> WindowInsets {
+        insets::to_logical(self.insets.get(), self.scale_factor.get())
+    }
+
     /// Runs the close callback once, when the activity is destroyed.
     pub(super) fn notify_close(&self) {
         if let Some(callback) = self.close_callback.take() {
@@ -293,8 +318,12 @@ impl AndroidWindowState {
         handled
     }
 
-    /// Dispatches a key event to GPUI, or routes it to the back action.
+    /// Dispatches a key event to GPUI. The Back key goes to the back action or
+    /// to the system, never to GPUI.
     pub(super) fn handle_key(&self, key: &Key) -> KeyOutcome {
+        if key.key_code == keymap::AKEYCODE_BACK {
+            return self.handle_back(key);
+        }
         if events::is_system_key(key.key_code) {
             return KeyOutcome::Unhandled;
         }
@@ -306,15 +335,32 @@ impl AndroidWindowState {
         }
     }
 
-    fn key_down(&self, key: &Key) -> KeyOutcome {
-        let held_by = self.presses.borrow().held_by(key.key_code);
+    /// Routes one event of the Back key. The back action takes the press when it
+    /// is enabled and has a handler. Otherwise the system keeps the key, so the
+    /// activity finishes unless the app takes it.
+    fn handle_back(&self, key: &Key) -> KeyOutcome {
         let available = self.back_enabled.get() && self.back_callback.is_set();
-        if events::back_action_takes(key.key_code, key.repeat_count, available, held_by) {
-            self.presses
-                .borrow_mut()
-                .press(key.key_code, Some(Consumer::BackAction));
-            return KeyOutcome::Handled;
+        let held_by = self.presses.borrow().held_by(key.key_code);
+        match events::back_step(key.action, key.repeat_count, available, held_by) {
+            BackStep::Take => {
+                self.presses
+                    .borrow_mut()
+                    .press(key.key_code, Some(Consumer::BackAction));
+                KeyOutcome::Handled
+            }
+            BackStep::Run => {
+                self.presses.borrow_mut().release(key.key_code);
+                KeyOutcome::Back
+            }
+            BackStep::System => {
+                // The system keeps the key, so no press of it is left with the app.
+                self.presses.borrow_mut().release(key.key_code);
+                KeyOutcome::Unhandled
+            }
         }
+    }
+
+    fn key_down(&self, key: &Key) -> KeyOutcome {
         let Some(input) = events::key_input(key) else {
             return KeyOutcome::Unhandled;
         };
@@ -328,9 +374,6 @@ impl AndroidWindowState {
 
     fn key_up(&self, key: &Key) -> KeyOutcome {
         let consumer = self.presses.borrow_mut().release(key.key_code);
-        if consumer == Some(Consumer::BackAction) {
-            return KeyOutcome::Back;
-        }
         // GPUI saw the key-down, or the system did, so the key-up goes the same way.
         if let Some(input) = events::key_input(key) {
             self.dispatch(input);
@@ -618,8 +661,30 @@ impl PlatformWindow for AndroidWindow {
         // Text input is connected in a later change.
     }
 
-    fn text_input_state_changed(&self, _change: TextInputStateChange) {
-        // Text input is connected in a later change.
+    fn insets(&self) -> WindowInsets {
+        self.state.logical_insets()
+    }
+
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
+        self.state.insets_changed_callback.set(callback);
+    }
+
+    fn show_soft_keyboard(&self) {
+        jni::show_soft_keyboard();
+    }
+
+    fn hide_soft_keyboard(&self) {
+        jni::hide_soft_keyboard();
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        // The keyboard follows the focus, as on iOS. The text itself is
+        // connected in a later change.
+        match change {
+            TextInputStateChange::FocusGained => jni::show_soft_keyboard(),
+            TextInputStateChange::FocusLost => jni::hide_soft_keyboard(),
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
+        }
     }
 
     fn set_back_handler(&self, callback: Box<dyn FnMut()>) {

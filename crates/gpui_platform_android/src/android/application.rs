@@ -6,7 +6,7 @@
 //! thread.
 
 use super::{
-    CallbackSlot, events, jni,
+    CallbackSlot, events, insets, jni,
     platform::AndroidPlatformState,
     window::{AndroidWindowState, KeyOutcome},
 };
@@ -140,6 +140,7 @@ pub(super) fn run(platform: &Rc<AndroidPlatformState>, on_finish_launching: Box<
             // A wake or a timeout needs only the work below.
             _ => {}
         });
+        drain_insets(platform);
         drain_input(platform);
         launch_when_surface_exists(platform);
         platform.dispatcher.flush_main_thread_tasks();
@@ -205,6 +206,18 @@ fn handle_main_event(platform: &Rc<AndroidPlatformState>, event: MainEvent<'_>) 
         MainEvent::Start | MainEvent::GainedFocus | MainEvent::LostFocus | MainEvent::Stop => {}
         MainEvent::SaveState { .. } => log::debug!("saving instance state is not supported yet"),
         event => log::debug!("activity event not handled yet: {event:?}"),
+    }
+}
+
+/// Applies the insets that the activity posted since the last wake. They are
+/// applied here, outside GPUI's callbacks, and the latest set is kept for a
+/// window that opens later.
+fn drain_insets(platform: &AndroidPlatformState) {
+    for raw in insets::INBOX.take_all() {
+        platform.insets.set(raw);
+        if let Some(window) = platform.window() {
+            window.set_insets(raw);
+        }
     }
 }
 

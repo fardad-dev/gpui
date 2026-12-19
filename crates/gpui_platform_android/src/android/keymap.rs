@@ -277,15 +277,13 @@ pub(crate) fn android_keycode_to_key(key_code: i32) -> Option<String> {
 
         // Menu key (context menu on some keyboards)
         AKEYCODE_MENU => "menu",
-        // The Android back button acts as escape.
-        AKEYCODE_BACK => "escape",
-
-        // Modifier keys, volume keys and system keys have no GPUI key.
+        // Modifier keys, volume keys and system keys have no GPUI key. The back
+        // key is the system's: the window routes it to the back action.
         AKEYCODE_SHIFT_LEFT | AKEYCODE_SHIFT_RIGHT | AKEYCODE_CTRL_LEFT | AKEYCODE_CTRL_RIGHT
         | AKEYCODE_ALT_LEFT | AKEYCODE_ALT_RIGHT | AKEYCODE_META_LEFT | AKEYCODE_META_RIGHT
         | AKEYCODE_FUNCTION | AKEYCODE_CAPS_LOCK | AKEYCODE_NUM_LOCK | AKEYCODE_SCROLL_LOCK
         | AKEYCODE_VOLUME_UP | AKEYCODE_VOLUME_DOWN | AKEYCODE_VOLUME_MUTE | AKEYCODE_HOME
-        | AKEYCODE_SYSRQ | AKEYCODE_BREAK => return None,
+        | AKEYCODE_BACK | AKEYCODE_SYSRQ | AKEYCODE_BREAK => return None,
 
         // Unknown or unmapped
         _ => return None,
@@ -485,11 +483,9 @@ mod tests {
     }
 
     #[test]
-    fn back_button_maps_to_escape() {
-        assert_eq!(
-            android_keycode_to_key(AKEYCODE_BACK),
-            Some("escape".to_string())
-        );
+    fn back_button_has_no_gpui_key() {
+        assert_eq!(android_keycode_to_key(AKEYCODE_BACK), None);
+        assert_eq!(android_key_to_keystroke(AKEYCODE_BACK, 0, 0), None);
     }
 
     #[test]
