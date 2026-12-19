@@ -12,6 +12,26 @@ use uuid::Uuid;
 /// device pixel.
 const BASELINE_DPI: i32 = 160;
 
+/// Device pixels per logical pixel for a density in dots per inch. A density
+/// of zero or less uses the baseline density.
+pub(super) fn scale_factor_for_dpi(density_dpi: i32) -> f32 {
+    let density = if density_dpi > 0 {
+        density_dpi
+    } else {
+        BASELINE_DPI
+    };
+    density as f32 / BASELINE_DPI as f32
+}
+
+/// The logical size of a physical size at `scale_factor` device pixels per
+/// logical pixel.
+pub(super) fn to_logical(physical: Size<DevicePixels>, scale_factor: f32) -> Size<Pixels> {
+    size(
+        px(physical.width.0 as f32 / scale_factor),
+        px(physical.height.0 as f32 / scale_factor),
+    )
+}
+
 /// Where a display's physical size comes from.
 #[derive(Clone)]
 enum Surface {
@@ -36,14 +56,9 @@ impl AndroidDisplay {
     /// Creates a display for `window`. A `density_dpi` of zero or less uses the
     /// baseline density.
     pub fn from_window(window: &NativeWindow, density_dpi: i32) -> Self {
-        let density = if density_dpi > 0 {
-            density_dpi
-        } else {
-            BASELINE_DPI
-        };
         Self {
             surface: Surface::Window(window.clone()),
-            scale_factor: density as f32 / BASELINE_DPI as f32,
+            scale_factor: scale_factor_for_dpi(density_dpi),
             id: window.ptr().as_ptr() as u64,
         }
     }
@@ -79,11 +94,7 @@ impl AndroidDisplay {
 
     /// Logical size in density-independent pixels.
     pub fn logical_size(&self) -> Size<Pixels> {
-        let physical = self.physical_size();
-        size(
-            px(physical.width.0 as f32 / self.scale_factor),
-            px(physical.height.0 as f32 / self.scale_factor),
-        )
+        to_logical(self.physical_size(), self.scale_factor)
     }
 
     /// Device pixels per logical pixel. Multiply logical pixels by this value

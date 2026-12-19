@@ -18,6 +18,17 @@ workspace = true
 path = "src/gpui_platform_android.rs"
 doctest = false
 
+[[example]]
+name = "android_example"
+path = "examples/android.rs"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[target.'cfg(target_os = "android")'.dev-dependencies]
+android_logger.workspace = true
+gpui_platform.workspace = true
+
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity.workspace = true
 anyhow.workspace = true
@@ -28,7 +39,9 @@ jni.workspace = true
 log.workspace = true
 memmap2.workspace = true
 ndk.workspace = true
+ndk-sys.workspace = true
 parking_lot.workspace = true
+raw-window-handle.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [package.metadata.docs.rs]
