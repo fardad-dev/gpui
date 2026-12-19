@@ -242,11 +242,45 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install the emulator and the x86_64 system image
+      - name: Install jq, zip and the JDK that build-apk.sh and the smoke script call
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq zip
+          for tool in jq zip javac keytool; do
+            command -v "$tool" > /dev/null || { echo "::error::$tool is not on PATH" >&2; exit 1; }
+          done
+          major="$(javac -version 2>&1 | sed -n 's/^javac \([0-9]*\).*/\1/p')"
+          (( major >= 11 )) || { echo "::error::build-apk.sh needs a JDK 11 or later: $(javac -version 2>&1)" >&2; exit 1; }
+      - name: Install the SDK packages the example and the emulator need
+        env:
+          BUILD_TOOLS_VERSION: '35.0.0'
+          NDK_VERSION: '27.1.12297006'
+        run: |
+          : "${ANDROID_HOME:?The runner does not set ANDROID_HOME}"
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           "$sdkmanager" --licenses <<< "$(printf 'y\n%.0s' {1..50})" > /dev/null
-          "$sdkmanager" --install emulator 'system-images;android-35;google_apis;x86_64'
+          # adb comes from platform-tools. build-apk.sh reads the android-35 platform,
+          # the newest build-tools under ANDROID_HOME (never older than the pinned
+          # one), and the NDK, which cargo-ndk finds through ANDROID_NDK_HOME.
+          "$sdkmanager" --install platform-tools emulator \
+            'platforms;android-35' \
+            "build-tools;$BUILD_TOOLS_VERSION" \
+            "ndk;$NDK_VERSION" \
+            'system-images;android-35;google_apis;x86_64'
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [[ -d "$ndk" ]] || { echo "::error::The NDK is not installed at $ndk" >&2; exit 1; }
+          for path in \
+              "$ndk" \
+              "$ANDROID_HOME/platforms/android-35/android.jar" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt2" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/d8" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/zipalign" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" \
+              "$ANDROID_HOME/platform-tools/adb"; do
+            [[ -e "$path" ]] || { echo "::error::Missing $path after sdkmanager" >&2; exit 1; }
+          done
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
       - name: Prepare Rust and cargo-ndk for x86_64
         run: |
           rustup target add x86_64-linux-android
