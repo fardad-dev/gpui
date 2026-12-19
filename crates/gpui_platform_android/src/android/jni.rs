@@ -106,9 +106,8 @@ pub(super) fn register_activity_natives(app: &AndroidApp) {
             if class_name(env, &class)? == GPUI_ACTIVITY_CLASS {
                 // SAFETY: each function has the parameters of the static native method
                 // that it is registered under, and returns nothing: `native_insets` takes
-                // an `int[]` (`([I)V`), `native_input_edit` takes a `long`, a `long`, an
-                // `int`, a `String` and two `int`s (`(JJILjava/lang/String;II)V`), and
-                // `native_keyboard_hidden` takes nothing (`()V`).
+                // an `int[]` (`([I)V`), and `native_input_edit` takes a `long`, a `long`,
+                // an `int`, a `String` and two `int`s (`(JJILjava/lang/String;II)V`).
                 let methods = unsafe {
                     [
                         NativeMethod::from_raw_parts(
@@ -120,11 +119,6 @@ pub(super) fn register_activity_natives(app: &AndroidApp) {
                             jni_str!("nativeInputEdit"),
                             jni_str!("(JJILjava/lang/String;II)V"),
                             native_input_edit as *const () as *mut c_void,
-                        ),
-                        NativeMethod::from_raw_parts(
-                            jni_str!("nativeKeyboardHidden"),
-                            jni_str!("()V"),
-                            native_keyboard_hidden as *const () as *mut c_void,
                         ),
                     ]
                 };
@@ -211,12 +205,6 @@ extern "system" fn native_input_edit<'local>(
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>();
-}
-
-/// `GpuiActivity.nativeKeyboardHidden`: the system closed the keyboard without
-/// GPUI asking. Runs on the Java UI thread, so it only posts the event.
-extern "system" fn native_keyboard_hidden(_unowned_env: EnvUnowned<'_>, _activity: JClass<'_>) {
-    text_input::INBOX.post(text_input::Message::KeyboardHidden);
 }
 
 /// Pushes the focused field's state to the keyboard's mirror. Any thread: the Java

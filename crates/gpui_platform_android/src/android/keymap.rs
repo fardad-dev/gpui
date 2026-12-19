@@ -292,6 +292,14 @@ pub(crate) fn android_keycode_to_key(key_code: i32) -> Option<String> {
     Some(key.to_string())
 }
 
+/// The text a key types from the character the system gave it. Control characters
+/// and DEL type no text, so Enter, Tab, Backspace and Escape have none, as the
+/// Linux backends give them.
+fn typed_character(unicode_char: u32) -> Option<String> {
+    let character = char::from_u32(unicode_char)?;
+    (character >= ' ' && character != '\u{7f}').then(|| character.to_string())
+}
+
 /// Builds a GPUI [`Keystroke`] from an Android key event.
 ///
 /// Returns `None` if the key code has no GPUI key, such as modifier-only keys.
@@ -309,7 +317,7 @@ pub(crate) fn android_key_to_keystroke(
     // Determine the character representation. Without a character from the
     // system, a Ctrl or Cmd chord has no text, so it gets none from the key name.
     let key_char = if unicode_char != 0 {
-        char::from_u32(unicode_char).map(|c| c.to_string())
+        typed_character(unicode_char)
     } else if key.len() == 1 && !modifiers.control && !modifiers.platform {
         // For single-character keys, derive the character from the key name,
         // applying shift to letters.
@@ -518,6 +526,39 @@ mod tests {
         let ks = android_key_to_keystroke(AKEYCODE_ENTER, 0, 0).unwrap();
         assert_eq!(ks.key, "enter");
         assert_eq!(ks.key_char, None);
+    }
+
+    #[test]
+    fn control_characters_type_no_text() {
+        // A control character from the system types no text, so the key has no
+        // key_char, as on the Linux backends.
+        for (key_code, unicode_char) in [
+            (AKEYCODE_ENTER, '\n'),
+            (AKEYCODE_NUMPAD_ENTER, '\n'),
+            (AKEYCODE_TAB, '\t'),
+            (AKEYCODE_DEL, '\u{8}'),
+            (AKEYCODE_DEL, '\u{7f}'),
+            (AKEYCODE_ESCAPE, '\u{1b}'),
+        ] {
+            let ks = android_key_to_keystroke(key_code, 0, unicode_char as u32).unwrap();
+            assert_eq!(ks.key_char, None, "key {key_code} with {unicode_char:?}");
+        }
+    }
+
+    #[test]
+    fn keys_without_a_system_character_type_no_text() {
+        for key_code in [AKEYCODE_ENTER, AKEYCODE_TAB, AKEYCODE_DEL, AKEYCODE_ESCAPE] {
+            let ks = android_key_to_keystroke(key_code, 0, 0).unwrap();
+            assert_eq!(ks.key_char, None, "key {key_code}");
+        }
+    }
+
+    #[test]
+    fn space_types_a_space() {
+        let from_system = android_key_to_keystroke(AKEYCODE_SPACE, 0, ' ' as u32).unwrap();
+        assert_eq!(from_system.key_char.as_deref(), Some(" "));
+        let from_name = android_key_to_keystroke(AKEYCODE_SPACE, 0, 0).unwrap();
+        assert_eq!(from_name.key_char.as_deref(), Some(" "));
     }
 
     #[test]

@@ -368,12 +368,27 @@ impl AndroidWindowState {
         let Some(input) = events::key_input(key) else {
             return KeyOutcome::Unhandled;
         };
-        let consumer = events::is_handled(self.dispatch(input)).then_some(Consumer::Gpui);
+        let result = self.dispatch(input.clone());
+        // A press that types its character is handled here, so the system does not
+        // type it again.
+        let typed = self.type_text(&input, result.as_ref());
+        let consumer = (typed || events::is_handled(result)).then_some(Consumer::Gpui);
         if self.presses.borrow_mut().press(key.key_code, consumer) {
             KeyOutcome::Unhandled
         } else {
             KeyOutcome::Handled
         }
+    }
+
+    /// Types the character of a key press that the app did not take into the
+    /// focused field. Returns whether text was typed.
+    fn type_text(&self, input: &PlatformInput, result: Option<&DispatchEventResult>) -> bool {
+        let has_input_handler = self.input_handler.is_set();
+        let Some(text) = events::typed_text(input, result, has_input_handler) else {
+            return false;
+        };
+        self.with_input_handler(|handler| handler.replace_text_in_range(None, text))
+            .is_some()
     }
 
     fn key_up(&self, key: &Key) -> KeyOutcome {
@@ -416,7 +431,7 @@ impl AndroidWindowState {
     }
 
     /// Sends a key press to GPUI: the key down, then the key up. The soft keyboard's
-    /// Enter and the Escape it gives when it closes go through here.
+    /// Enter goes through here.
     pub(super) fn press_key(&self, key_code: i32) {
         for action in [keymap::AKEY_EVENT_ACTION_DOWN, keymap::AKEY_EVENT_ACTION_UP] {
             let key = Key {

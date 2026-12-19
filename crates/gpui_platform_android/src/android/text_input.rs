@@ -141,9 +141,6 @@ fn ordered(a: usize, b: usize) -> Range<usize> {
 pub(super) enum Message {
     /// An edit made in `session`, the sequence number of the edit.
     Edit { session: u64, seq: u64, edit: Edit },
-    /// The system closed the keyboard without GPUI asking. GPUI gets an Escape
-    /// press, as the keyboard's back key gives the field.
-    KeyboardHidden,
     /// The window's field changed on the main thread. The main loop pushes the state.
     Refresh,
 }
@@ -228,7 +225,6 @@ pub(super) fn drain(window: Option<&AndroidWindowState>) {
 fn handle(window: &AndroidWindowState, message: Message) {
     match message {
         Message::Refresh => {}
-        Message::KeyboardHidden => window.press_key(keymap::AKEYCODE_ESCAPE),
         Message::Edit { session, seq, edit } => {
             // Every edit is answered, even one that is dropped, so the mirror
             // can accept the next push.
