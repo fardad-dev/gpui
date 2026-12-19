@@ -4,7 +4,8 @@
 # Cargo runs a test binary through this script when
 # CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER points at it. The script pushes the
 # binary to /data/local/tmp/gpui-tests, runs it there with the same arguments,
-# and exits with the binary's exit status.
+# removes the binary and the directory again, and exits with the binary's exit
+# status.
 #
 # Usage, with the binary from a cargo-ndk build:
 #   sh examples/android/test-runner.sh path/to/test-binary [TEST_ARGS...]
@@ -53,7 +54,14 @@ done
 remote_command="$remote_command; echo $marker\$?"
 
 status_file=$(mktemp)
-trap 'rm -f "$status_file"' EXIT
+# Runs on every exit. It leaves the exit status alone: `exit` sets it before
+# the trap runs.
+cleanup() {
+    rm -f "$status_file"
+    adb_device shell rm -f "$remote_binary" >/dev/null 2>&1 || true
+    adb_device shell rmdir "$remote_dir" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 
 adb_device shell "$remote_command" | tr -d '\r' | while IFS= read -r line; do
     case "$line" in
