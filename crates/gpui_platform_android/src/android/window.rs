@@ -72,6 +72,8 @@ pub(super) struct AndroidWindowState {
     /// Whether the next frame repaints everything. It is set after a new
     /// surface, a size change and a renderer request.
     force_next_frame: Cell<bool>,
+    /// Whether a frame of this window has been presented. The first one is logged.
+    first_frame_presented: Cell<bool>,
     input_handler: CallbackSlot<PlatformInputHandler>,
     request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
@@ -139,6 +141,7 @@ impl AndroidWindow {
             active: Cell::new(false),
             visibility: Cell::new(WindowVisibility::Visible),
             force_next_frame: Cell::new(true),
+            first_frame_presented: Cell::new(false),
             input_handler: CallbackSlot::default(),
             request_frame_callback: CallbackSlot::default(),
             input_callback: CallbackSlot::default(),
@@ -490,15 +493,27 @@ impl Drop for AndroidWindowState {
 }
 
 impl HasWindowHandle for AndroidWindow {
+    /// The raw handle of the surface's `ANativeWindow`.
+    ///
+    /// The handle is valid only while the surface exists. Android destroys the
+    /// surface when the activity goes to the background (`TerminateWindow`), so a
+    /// handle must not be used after that event. While the surface is detached
+    /// this returns `Err(HandleError::Unavailable)`.
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let native_window = self.state.native_window.borrow();
-        let native_window = native_window.as_ref().ok_or(HandleError::Unavailable)?;
-        let handle = AndroidNdkWindowHandle::new(native_window.ptr().cast());
-        // SAFETY: the pointer is the `ANativeWindow` that the window holds while
-        // it has a surface. Callers must drop the handle before `TerminateWindow`
-        // releases that surface.
-        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::AndroidNdk(handle)) })
+        surface_handle(self.state.native_window.borrow().as_ref())
     }
+}
+
+/// The raw handle of `native_window`, or `Unavailable` when the surface is detached.
+fn surface_handle<'a>(
+    native_window: Option<&NativeWindow>,
+) -> Result<WindowHandle<'a>, HandleError> {
+    let native_window = native_window.ok_or(HandleError::Unavailable)?;
+    let handle = AndroidNdkWindowHandle::new(native_window.ptr().cast());
+    // SAFETY: the pointer is the `ANativeWindow` that the window holds while it
+    // has a surface. `window_handle` returns `Unavailable` once that surface is
+    // released, and callers must drop the handle before `TerminateWindow`.
+    Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::AndroidNdk(handle)) })
 }
 
 impl HasDisplayHandle for AndroidWindow {
@@ -687,6 +702,10 @@ impl PlatformWindow for AndroidWindow {
             self.state.force_next_frame.set(true);
         }
         if presented {
+            // Logged once per window. A replaced surface keeps the window, so it does not log again.
+            if !self.state.first_frame_presented.replace(true) {
+                log::info!("the window presented its first frame");
+            }
             DrawOutcome::Presented
         } else {
             DrawOutcome::Deferred
@@ -707,7 +726,9 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
-        // Text input is connected in a later change.
+        // The keyboard reads the selection from the text mirror, which the main
+        // loop keeps current, and requests no cursor anchor. So the caret rectangle
+        // is not sent to it.
     }
 
     fn insets(&self) -> WindowInsets {
@@ -754,5 +775,18 @@ impl PlatformWindow for AndroidWindow {
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
         self.state.text_input.set_configuration(&configuration);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_surface_has_no_window_handle() {
+        assert!(matches!(
+            surface_handle(None),
+            Err(HandleError::Unavailable)
+        ));
     }
 }

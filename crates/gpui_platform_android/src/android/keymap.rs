@@ -314,11 +314,14 @@ pub(crate) fn android_key_to_keystroke(
     let key = android_keycode_to_key(key_code)?;
     let modifiers = android_meta_to_modifiers(meta_state);
 
-    // Determine the character representation. Without a character from the
-    // system, a Ctrl or Cmd chord has no text, so it gets none from the key name.
-    let key_char = if unicode_char != 0 {
+    // A Ctrl or Meta chord types no text: Ctrl makes the key a command, and the
+    // Linux backends type no text for its control characters. Alt keeps the
+    // character the system gave, as the Linux backends keep it, so Alt+c types c.
+    let key_char = if modifiers.control || modifiers.platform {
+        None
+    } else if unicode_char != 0 {
         typed_character(unicode_char)
-    } else if key.len() == 1 && !modifiers.control && !modifiers.platform {
+    } else if key.len() == 1 {
         // For single-character keys, derive the character from the key name,
         // applying shift to letters.
         let ch = key.chars().next().unwrap();
@@ -519,6 +522,29 @@ mod tests {
         assert!(ks.modifiers.control);
         // A chord types no text, so the key name is not used as the character.
         assert_eq!(ks.key_char, None);
+    }
+
+    #[test]
+    fn ctrl_chord_with_a_character_types_no_text() {
+        // The system can report 'c' for Ctrl+C. A Ctrl chord still types nothing.
+        let ks = android_key_to_keystroke(AKEYCODE_C, AMETA_CTRL_ON, 'c' as u32).unwrap();
+        assert_eq!(ks.key, "c");
+        assert!(ks.modifiers.control);
+        assert_eq!(ks.key_char, None);
+    }
+
+    #[test]
+    fn meta_chord_with_a_character_types_no_text() {
+        let ks = android_key_to_keystroke(AKEYCODE_C, AMETA_META_ON, 'c' as u32).unwrap();
+        assert!(ks.modifiers.platform);
+        assert_eq!(ks.key_char, None);
+    }
+
+    #[test]
+    fn alt_chord_keeps_the_character_as_linux_does() {
+        let ks = android_key_to_keystroke(AKEYCODE_C, AMETA_ALT_ON, 'c' as u32).unwrap();
+        assert!(ks.modifiers.alt);
+        assert_eq!(ks.key_char.as_deref(), Some("c"));
     }
 
     #[test]

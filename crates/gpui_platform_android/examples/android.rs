@@ -556,10 +556,3 @@ fn android_main(app: android_activity::AndroidApp) {
         cx.activate(true);
     });
 }
-
-// The example is a cdylib, so no runner calls `main` on other targets.
-#[cfg(not(target_os = "android"))]
-#[allow(dead_code)]
-fn main() {
-    eprintln!("Build this example for an Android target with examples/android/build-apk.sh.");
-}

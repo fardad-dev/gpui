@@ -15,8 +15,6 @@ mod text_input;
 mod window;
 
 pub use application::init;
-pub use dispatcher::AndroidDispatcher;
-pub use display::AndroidDisplay;
 
 use std::{
     cell::{Cell, RefCell},

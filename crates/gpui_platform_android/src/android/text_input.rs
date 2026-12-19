@@ -210,13 +210,16 @@ impl TextInputState {
 
 /// Takes the keyboard's messages and applies them to the window, then pushes the
 /// field's state if it changed. Called on the main loop after the input events.
-/// Messages wait on the queue while there is no window, and are then dropped.
+///
+/// Without a window the messages stay queued, and the next drain with a window
+/// applies them. They are not taken and dropped: every edit must be answered
+/// with its sequence number, because the mirror ignores a pushed state until the
+/// state answers all of its edits.
 pub(super) fn drain(window: Option<&AndroidWindowState>) {
-    let messages = INBOX.take_all();
     let Some(window) = window else {
         return;
     };
-    for message in messages {
+    for message in INBOX.take_all() {
         handle(window, message);
     }
     push_if_pending(window);
@@ -1067,6 +1070,14 @@ mod tests {
             enter.ime_options,
             IME_ACTION_NONE | IME_FLAG_NO_ENTER_ACTION | IME_FLAG_NO_EXTRACT_UI
         );
+    }
+
+    #[test]
+    fn messages_wait_in_the_inbox_while_there_is_no_window() {
+        // Only this test posts to the static inbox, so the test does not race another.
+        INBOX.post(Message::Refresh);
+        drain(None);
+        assert_eq!(INBOX.take_all().len(), 1);
     }
 
     #[test]

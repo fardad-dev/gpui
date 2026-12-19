@@ -37,13 +37,14 @@ pub(super) fn to_logical(physical: Size<DevicePixels>, scale_factor: f32) -> Siz
 enum Surface {
     /// The window's current size, so rotations and resizes are picked up.
     Window(NativeWindow),
-    /// A size fixed at creation, for displays without a window.
+    /// A size fixed at creation. Only the tests make displays without a window.
+    #[cfg(test)]
     Fixed(Size<DevicePixels>),
 }
 
 /// A display on Android.
 #[derive(Clone)]
-pub struct AndroidDisplay {
+pub(crate) struct AndroidDisplay {
     surface: Surface,
     /// Device pixels per logical pixel, relative to the 160 dpi baseline.
     scale_factor: f32,
@@ -55,7 +56,7 @@ pub struct AndroidDisplay {
 impl AndroidDisplay {
     /// Creates a display for `window`. A `density_dpi` of zero or less uses the
     /// baseline density.
-    pub fn from_window(window: &NativeWindow, density_dpi: i32) -> Self {
+    pub(crate) fn from_window(window: &NativeWindow, density_dpi: i32) -> Self {
         Self {
             surface: Surface::Window(window.clone()),
             scale_factor: scale_factor_for_dpi(density_dpi),
@@ -64,7 +65,8 @@ impl AndroidDisplay {
     }
 
     /// Creates a display with a fixed size and a scale factor of one.
-    pub fn headless(width: i32, height: i32) -> Self {
+    #[cfg(test)]
+    fn headless(width: i32, height: i32) -> Self {
         Self {
             surface: Surface::Fixed(size(DevicePixels(width), DevicePixels(height))),
             scale_factor: 1.0,
@@ -73,38 +75,42 @@ impl AndroidDisplay {
     }
 
     /// Physical width in device pixels.
-    pub fn physical_width(&self) -> DevicePixels {
+    #[cfg(test)]
+    pub(crate) fn physical_width(&self) -> DevicePixels {
         self.physical_size().width
     }
 
     /// Physical height in device pixels.
-    pub fn physical_height(&self) -> DevicePixels {
+    #[cfg(test)]
+    pub(crate) fn physical_height(&self) -> DevicePixels {
         self.physical_size().height
     }
 
     /// Physical size in device pixels.
-    pub fn physical_size(&self) -> Size<DevicePixels> {
+    pub(crate) fn physical_size(&self) -> Size<DevicePixels> {
         match &self.surface {
             Surface::Window(window) => {
                 size(DevicePixels(window.width()), DevicePixels(window.height()))
             }
+            #[cfg(test)]
             Surface::Fixed(fixed) => *fixed,
         }
     }
 
     /// Logical size in density-independent pixels.
-    pub fn logical_size(&self) -> Size<Pixels> {
+    pub(crate) fn logical_size(&self) -> Size<Pixels> {
         to_logical(self.physical_size(), self.scale_factor)
     }
 
     /// Device pixels per logical pixel. Multiply logical pixels by this value
     /// to get device pixels.
-    pub fn scale_factor(&self) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn scale_factor(&self) -> f32 {
         self.scale_factor
     }
 
     /// Density in dots per inch, rounded to the nearest whole value.
-    pub fn dpi(&self) -> i32 {
+    pub(crate) fn dpi(&self) -> i32 {
         (self.scale_factor * BASELINE_DPI as f32).round() as i32
     }
 }
