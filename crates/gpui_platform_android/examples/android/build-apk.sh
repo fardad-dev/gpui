@@ -49,6 +49,13 @@ else
 fi
 android_home="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$default_android_home}}"
 platform="${ANDROID_PLATFORM:-android-35}"
+# The ABI of the device, or of the emulator's image: arm64-v8a or x86_64.
+abi="${ANDROID_ABI:-arm64-v8a}"
+case "$abi" in
+    arm64-v8a) triple=aarch64-linux-android ;;
+    x86_64) triple=x86_64-linux-android ;;
+    *) fail "ANDROID_ABI must be arm64-v8a or x86_64, not $abi" ;;
+esac
 
 build_tools="$(ls -d "$android_home"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
 [[ -n "$build_tools" ]] || fail "no build-tools under $android_home/build-tools"
@@ -77,7 +84,7 @@ mkdir -p "$output_directory"
 work_directory="$(mktemp -d "$output_directory/work.XXXXXX")"
 trap 'rm -rf "$work_directory"' EXIT
 
-cargo ndk -t arm64-v8a -P 26 build -p gpui_platform_android --example android_example "$@"
+cargo ndk -t "$abi" -P 26 build -p gpui_platform_android --example android_example "$@"
 
 # cargo-ndk writes the library under the target triple and the profile, which
 # is debug unless the arguments ask for release.
@@ -87,12 +94,12 @@ for argument in "$@"; do
         profile=release
     fi
 done
-library="$target_directory/aarch64-linux-android/$profile/examples/libandroid_example.so"
+library="$target_directory/$triple/$profile/examples/libandroid_example.so"
 [[ -f "$library" ]] || fail "missing $library after the build"
 
 # The library name must match android.app.lib_name in the manifest.
-mkdir -p "$work_directory/lib/arm64-v8a"
-cp "$library" "$work_directory/lib/arm64-v8a/libandroid_example.so"
+mkdir -p "$work_directory/lib/$abi"
+cp "$library" "$work_directory/lib/$abi/libandroid_example.so"
 
 # The activity class, compiled against the platform and dexed for API 26.
 classes_directory="$work_directory/classes"
@@ -108,7 +115,7 @@ mkdir -p "$classes_directory"
 
 # The library is stored uncompressed, so zipalign can page-align it. classes.dex
 # is stored too, as aapt2 stores it in an APK.
-(cd "$work_directory" && zip -q -X -0 base.apk classes.dex lib/arm64-v8a/libandroid_example.so)
+(cd "$work_directory" && zip -q -X -0 base.apk classes.dex "lib/$abi/libandroid_example.so")
 "$zipalign" -f -p 4 "$work_directory/base.apk" "$work_directory/aligned.apk"
 
 if [[ ! -f "$keystore" ]]; then
