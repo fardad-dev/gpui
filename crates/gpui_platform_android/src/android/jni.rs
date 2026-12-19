@@ -8,6 +8,7 @@
 use super::{
     application,
     insets::{self, RawInsets},
+    text_input,
 };
 use android_activity::AndroidApp;
 use anyhow::{Context as _, Result};
@@ -103,18 +104,32 @@ pub(super) fn register_activity_natives(app: &AndroidApp) {
         let mut class = env.get_object_class(activity)?;
         loop {
             if class_name(env, &class)? == GPUI_ACTIVITY_CLASS {
-                // SAFETY: `native_insets` has the parameters of a static native
-                // method that takes one `int[]` and returns nothing, which is the
-                // signature `([I)V` of `GpuiActivity.nativeInsets`.
-                let method = unsafe {
-                    NativeMethod::from_raw_parts(
-                        jni_str!("nativeInsets"),
-                        jni_str!("([I)V"),
-                        native_insets as *const () as *mut c_void,
-                    )
+                // SAFETY: each function has the parameters of the static native method
+                // that it is registered under, and returns nothing: `native_insets` takes
+                // an `int[]` (`([I)V`), `native_input_edit` takes a `long`, a `long`, an
+                // `int`, a `String` and two `int`s (`(JJILjava/lang/String;II)V`), and
+                // `native_keyboard_hidden` takes nothing (`()V`).
+                let methods = unsafe {
+                    [
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeInsets"),
+                            jni_str!("([I)V"),
+                            native_insets as *const () as *mut c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeInputEdit"),
+                            jni_str!("(JJILjava/lang/String;II)V"),
+                            native_input_edit as *const () as *mut c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeKeyboardHidden"),
+                            jni_str!("()V"),
+                            native_keyboard_hidden as *const () as *mut c_void,
+                        ),
+                    ]
                 };
-                // SAFETY: the function pointer matches the signature, as above.
-                unsafe { env.register_native_methods(&class, &[method]) }?;
+                // SAFETY: the function pointers match the signatures, as above.
+                unsafe { env.register_native_methods(&class, &methods) }?;
                 return Ok(true);
             }
             match env.get_superclass(&class)? {
@@ -164,6 +179,73 @@ extern "system" fn native_insets<'local>(
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `GpuiActivity.nativeInputEdit`: one edit that the soft keyboard made to the
+/// mirror of the focused field. Runs on the Java UI thread, so it only posts the
+/// edit, which the main loop applies.
+extern "system" fn native_input_edit<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _activity: JClass<'local>,
+    session: i64,
+    seq: i64,
+    kind: i32,
+    text: JString<'local>,
+    start: i32,
+    end: i32,
+) {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let text = if text.is_null() {
+                None
+            } else {
+                Some(String::from(text.mutf8_chars(env)?))
+            };
+            if let Some(edit) = text_input::Edit::decode(kind, text, start, end) {
+                text_input::INBOX.post(text_input::Message::Edit {
+                    session: session as u64,
+                    seq: seq as u64,
+                    edit,
+                });
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `GpuiActivity.nativeKeyboardHidden`: the system closed the keyboard without
+/// GPUI asking. Runs on the Java UI thread, so it only posts the event.
+extern "system" fn native_keyboard_hidden(_unowned_env: EnvUnowned<'_>, _activity: JClass<'_>) {
+    text_input::INBOX.post(text_input::Message::KeyboardHidden);
+}
+
+/// Pushes the focused field's state to the keyboard's mirror. Any thread: the Java
+/// side runs it on its UI thread. `state` holds the values that
+/// `GpuiActivity.applyState` reads.
+pub(super) fn update_text_input(session: u64, seq: u64, text: &str, state: &[i32]) {
+    if !ACTIVITY_HAS_NATIVES.load(Ordering::Acquire) {
+        return;
+    }
+    let updated = with_activity(|env, activity| {
+        let text = env.new_string(text)?;
+        let values = env.new_int_array(state.len())?;
+        values.set_region(env, 0, state)?;
+        env.call_method(
+            activity,
+            jni_str!("gpuiInputState"),
+            jni_sig!("(JJLjava/lang/String;[I)V"),
+            &[
+                JValue::Long(session as i64),
+                JValue::Long(seq as i64),
+                JValue::Object(&text),
+                JValue::Object(&values),
+            ],
+        )?
+        .v()
+    });
+    if let Err(error) = updated {
+        log::warn!("failed to update the soft keyboard: {error:#}");
+    }
 }
 
 /// Shows the soft keyboard through the activity. Does nothing when the activity

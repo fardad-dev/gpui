@@ -12,6 +12,7 @@ use super::{
     insets::RawInsets,
     jni::{java_string, register_activity_natives, with_activity},
     keymap::AndroidKeyboardLayout,
+    text_input,
     window::{AndroidWindow, AndroidWindowState},
 };
 use android_activity::AndroidApp;
@@ -69,6 +70,7 @@ impl AndroidPlatform {
     /// Creates the platform on the thread that owns the app's looper. Also
     /// registers the activity's natives, which the insets and the keyboard use.
     pub(super) fn new(app: AndroidApp) -> Self {
+        text_input::INBOX.set_waker(app.create_waker());
         register_activity_natives(&app);
         let dispatcher = Arc::new(AndroidDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());

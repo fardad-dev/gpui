@@ -11,6 +11,7 @@ use super::{
     events::{self, BackStep, Clock, Consumer, Key, KeyPresses, Motion, Touches},
     insets::{self, RawInsets},
     jni, keymap, platform,
+    text_input::TextInputState,
 };
 use anyhow::{Context as _, Result};
 use futures::channel::oneshot;
@@ -93,6 +94,8 @@ pub(super) struct AndroidWindowState {
     /// Whether the app handles the system back action.
     back_enabled: Cell<bool>,
     back_callback: CallbackSlot<Box<dyn FnMut()>>,
+    /// The soft keyboard's session, its pending state push and its configuration.
+    pub(super) text_input: TextInputState,
 }
 
 /// What became of a key event.
@@ -153,6 +156,7 @@ impl AndroidWindow {
             mouse_position: Cell::new(Point::default()),
             back_enabled: Cell::new(false),
             back_callback: CallbackSlot::default(),
+            text_input: TextInputState::default(),
         };
         Ok(Self {
             state: Rc::new(state),
@@ -411,6 +415,31 @@ impl AndroidWindowState {
         self.input_callback.with(|callback| callback(input))
     }
 
+    /// Sends a key press to GPUI: the key down, then the key up. The soft keyboard's
+    /// Enter and the Escape it gives when it closes go through here.
+    pub(super) fn press_key(&self, key_code: i32) {
+        for action in [keymap::AKEY_EVENT_ACTION_DOWN, keymap::AKEY_EVENT_ACTION_UP] {
+            let key = Key {
+                key_code,
+                action,
+                meta_state: 0,
+                repeat_count: 0,
+                unicode_char: 0,
+            };
+            if let Some(input) = events::key_input(&key) {
+                self.dispatch(input);
+            }
+        }
+    }
+
+    /// Runs `callback` with the window's input handler, if GPUI has registered one.
+    pub(super) fn with_input_handler<R>(
+        &self,
+        callback: impl FnOnce(&mut PlatformInputHandler) -> R,
+    ) -> Option<R> {
+        self.input_handler.with(callback)
+    }
+
     fn surface(&self) -> Option<Surface> {
         self.native_window.borrow().clone().map(Surface)
     }
@@ -520,6 +549,11 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        // GPUI registers the handler during the draw, so only the field's identity is
+        // read here. The main loop reads the field's text.
+        self.state
+            .text_input
+            .observe_focus(input_handler.focus_id());
         self.state.input_handler.set(input_handler);
     }
 
@@ -678,12 +712,20 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
-        // The keyboard follows the focus, as on iOS. The text itself is
-        // connected in a later change.
+        // The keyboard follows the focus, as on iOS. GPUI calls this during its
+        // update, so the state is pushed by the main loop, not here.
         match change {
-            TextInputStateChange::FocusGained => jni::show_soft_keyboard(),
-            TextInputStateChange::FocusLost => jni::hide_soft_keyboard(),
-            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
+            TextInputStateChange::FocusGained => {
+                self.state.text_input.request_push();
+                jni::show_soft_keyboard();
+            }
+            TextInputStateChange::FocusLost => {
+                self.state.text_input.lose_focus();
+                jni::hide_soft_keyboard();
+            }
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
+                self.state.text_input.request_push();
+            }
         }
     }
 
@@ -695,7 +737,7 @@ impl PlatformWindow for AndroidWindow {
         self.state.back_enabled.set(enabled);
     }
 
-    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {
-        // Text input is connected in a later change.
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        self.state.text_input.set_configuration(&configuration);
     }
 }
