@@ -66,7 +66,8 @@ device_abi="$(adb_device shell getprop ro.product.cpu.abi | tr -d '\r')"
 [[ "$device_abi" == "$abi" ]] \
     || fail "$serial runs $device_abi, but ANDROID_ABI is $abi"
 
-ANDROID_ABI="$abi" bash "$example_directory/build-apk.sh" --locked
+# Release: the emulator's Vulkan driver crashes on the debug object names wgpu sets in debug builds.
+ANDROID_ABI="$abi" bash "$example_directory/build-apk.sh" --release --locked
 apk="$target_dir/gpui-android-example/GPUIAndroidExample.apk"
 
 install_log="$(adb_device install -r "$apk" 2>&1 || true)"
