@@ -379,8 +379,9 @@ public class GpuiActivity extends NativeActivity {
          * follows it. A state of another session is taken at once: the field changed.
          *
          * <p>The keyboard is restarted when the field changed, when its configuration changed or
-         * when the text changed outside it. A selection that moved outside it is reported with
-         * {@code updateSelection}.
+         * when the text changed outside its own edits. A window that moved over the same text is
+         * not a change: the mirror takes it, and a new base or selection is reported with
+         * {@code updateSelection}. A selection that moved outside the mirror is reported the same way.
          */
         void applyState(long nextSession, long seq, String text, int[] state) {
             boolean fieldChanged = nextSession != session;
@@ -389,13 +390,14 @@ public class GpuiActivity extends NativeActivity {
             int oldEnd = selectionEnd();
             int oldComposeStart = composeStart;
             int oldComposeEnd = composeEnd;
-            boolean textChanged = !text.contentEquals(mirror);
+            int oldBase = base;
+            boolean textChanged = textDiffers(state[0], text);
             boolean editorChanged = state[5] != inputType || state[6] != imeOptions;
             session = nextSession;
             base = state[0];
             inputType = state[5];
             imeOptions = state[6];
-            if (textChanged) mirror.replace(0, mirror.length(), text);
+            if (!text.contentEquals(mirror)) mirror.replace(0, mirror.length(), text);
             int length = mirror.length();
             int start = clamp(state[1], 0, length);
             int end = clamp(state[2], 0, length);
@@ -411,10 +413,25 @@ public class GpuiActivity extends NativeActivity {
             if (imm == null) return;
             if (fieldChanged || editorChanged || textChanged) {
                 imm.restartInput(this);
-            } else if (selectionStart() != oldStart || selectionEnd() != oldEnd
+            } else if (base != oldBase || selectionStart() != oldStart || selectionEnd() != oldEnd
                     || composeStart != oldComposeStart || composeEnd != oldComposeEnd) {
                 imm.updateSelection(this, selectionStart(), selectionEnd(), composeStart, composeEnd);
             }
+        }
+
+        /**
+         * Whether the pushed text differs from the mirror over the text that both cover. The
+         * mirror holds the text around the selection, so the window moves as the caret does, and
+         * a push after one of the keyboard's own edits covers a shifted range of the same text.
+         * Only the shared range is compared: it is the text the keyboard saw, and a change there
+         * is one its edits do not explain. Two windows that share no text differ unless both are empty.
+         */
+        private boolean textDiffers(int nextBase, String text) {
+            int start = Math.max(base, nextBase);
+            int end = Math.min(base + mirror.length(), nextBase + text.length());
+            if (start >= end) return mirror.length() != 0 || !text.isEmpty();
+            return !mirror.subSequence(start - base, end - base).toString()
+                    .equals(text.substring(start - nextBase, end - nextBase));
         }
 
         /**
@@ -585,8 +602,11 @@ public class GpuiActivity extends NativeActivity {
                     }
                     return true;
                 }
+                // A key pressed with Ctrl, Alt or Meta is a shortcut here, so it commits no text.
+                boolean chord = event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed();
                 int character = event.getUnicodeChar();
-                if (event.getAction() == KeyEvent.ACTION_DOWN && character != 0 && !Character.isISOControl(character)) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && !chord && character != 0
+                        && !Character.isISOControl(character)) {
                     return commitText(new String(Character.toChars(character)), 1);
                 }
                 return false;

@@ -48,7 +48,9 @@ static VSYNC_PENDING: AtomicBool = AtomicBool::new(false);
 /// Android recreates the activity in the same process after some
 /// configuration changes, which runs `android_main` again. Each call replaces
 /// the stored app. A platform keeps the app it was created with, so a run in
-/// progress is not affected.
+/// progress is not affected. The stored app is removed when that run's main
+/// loop returns, so the static does not keep the destroyed activity's
+/// reference; the platform's own copy goes when the platform is dropped.
 pub fn init(app: AndroidApp) {
     set_app(&ANDROID_APP, app);
 }
@@ -61,6 +63,11 @@ pub(super) fn app() -> Option<AndroidApp> {
 /// Stores `app` in `slot`, replacing the value stored before.
 fn set_app<T>(slot: &Mutex<Option<T>>, app: T) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(app);
+}
+
+/// Removes the value stored in `slot` and returns it.
+fn take_app<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// A copy of the value stored in `slot`.
@@ -149,6 +156,9 @@ pub(super) fn run(platform: &Rc<AndroidPlatformState>, on_finish_launching: Box<
         pump_frames(platform);
     }
     log::info!("the Android main loop has exited");
+    // The loop returns only after the activity's Destroy, so the static's copy of
+    // the app is no longer needed.
+    drop(take_app(&ANDROID_APP));
 }
 
 /// Runs the launch callback once the activity has a window surface.
@@ -464,6 +474,17 @@ mod tests {
         let slot = Mutex::new(None);
         assert_eq!(get_app(&slot), None::<u32>);
         set_app(&slot, 1);
+        set_app(&slot, 2);
+        assert_eq!(get_app(&slot), Some(2));
+    }
+
+    #[test]
+    fn taken_app_leaves_the_slot_empty_for_a_later_init() {
+        let slot = Mutex::new(None);
+        set_app(&slot, 1);
+        assert_eq!(take_app(&slot), Some(1));
+        assert_eq!(get_app(&slot), None);
+        assert_eq!(take_app(&slot), None);
         set_app(&slot, 2);
         assert_eq!(get_app(&slot), Some(2));
     }

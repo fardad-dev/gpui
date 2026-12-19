@@ -7,6 +7,6 @@
 //! main thread and on background threads, the display model, and the mapping
 //! from Android key codes to GPUI keystrokes.
 
-pub mod android;
+mod android;
 
-pub use android::{AndroidDispatcher, AndroidDisplay, current_platform, init};
+pub use android::{current_platform, init};

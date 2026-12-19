@@ -42,9 +42,11 @@ pub(super) fn with_activity<T>(
     // SAFETY: the pointer is the process's JavaVM, which lives as long as the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     vm.attach_current_thread(|env| {
-        // SAFETY: the pointer is the activity's global reference, which
-        // android-activity keeps alive while the activity exists. `JObject`
-        // does not delete the reference when it is dropped.
+        // SAFETY: `activity_as_ptr` is the activity's JNI global reference. Its
+        // documentation says it is valid until the `AndroidApp` is dropped. `app`
+        // is a clone that lives for this whole call, so the reference is valid for
+        // the closure. `JObject` never deletes the reference, so wrapping it does
+        // not free it.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
         f(env, &activity).map_err(|error| {
             clear_exception(env);
