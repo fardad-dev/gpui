@@ -99,8 +99,8 @@ public class GpuiActivity extends NativeActivity {
     /**
      * Notices when the system closes the keyboard without GPUI asking. On Android 13 and later
      * the system closes it on back without any key event reaching the proxy, so the field keeps
-     * the focus with no keyboard. The native side is told, and the next tap on the field shows
-     * the keyboard again.
+     * the focus with no keyboard. The keyboard then stays closed, also when the window regains
+     * the focus, until the app asks for it again.
      */
     private final Runnable imeWatch = new Runnable() {
         @Override public void run() {
@@ -110,7 +110,6 @@ public class GpuiActivity extends NativeActivity {
             } else if (imeSeen) {
                 imeSeen = false;
                 keyboardWanted = false;
-                nativeKeyboardHidden();
                 return;
             } else if (++imeWatchTicks > IME_WATCH_TICKS) {
                 return;
@@ -628,7 +627,4 @@ public class GpuiActivity extends NativeActivity {
      * side only posts it.
      */
     private static native void nativeInputEdit(long session, long seq, int kind, String text, int start, int end);
-
-    /** The system closed the keyboard without the app asking. */
-    private static native void nativeKeyboardHidden();
 }

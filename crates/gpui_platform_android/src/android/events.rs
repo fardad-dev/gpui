@@ -9,8 +9,8 @@
 
 use super::keymap::{self, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP};
 use gpui::{
-    DispatchEventResult, Instant, KeyDownEvent, KeyUpEvent, PlatformInput, Point, TouchEvent,
-    TouchId, TouchPhase, px,
+    DispatchEventResult, Instant, KeyDownEvent, KeyUpEvent, Modifiers, PlatformInput, Point,
+    TouchEvent, TouchId, TouchPhase, px,
 };
 use std::time::Duration;
 
@@ -301,9 +301,33 @@ pub(super) fn is_handled(result: Option<DispatchEventResult>) -> bool {
     result.is_some_and(|result| !result.propagate || result.default_prevented)
 }
 
+/// The text that a key press types into the focused field, when the app did not
+/// take the press. `result` is what the app's input callback returned, and no
+/// result counts as letting the press through. The press types its character
+/// only when it got through, a field can take text, and the press has no
+/// modifier but Shift. A Ctrl or Alt chord types nothing.
+pub(super) fn typed_text<'a>(
+    input: &'a PlatformInput,
+    result: Option<&DispatchEventResult>,
+    has_input_handler: bool,
+) -> Option<&'a str> {
+    let PlatformInput::KeyDown(event) = input else {
+        return None;
+    };
+    let propagated = result.is_none_or(|result| result.propagate);
+    if !propagated || !has_input_handler {
+        return None;
+    }
+    if !event.keystroke.modifiers.is_subset_of(&Modifiers::shift()) {
+        return None;
+    }
+    event.keystroke.key_char.as_deref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Keystroke;
 
     const SCALE: f32 = 2.;
 
@@ -734,5 +758,136 @@ mod tests {
         assert!(!is_handled(result(true, false)));
         assert!(is_handled(result(true, true)));
         assert!(is_handled(result(false, false)));
+    }
+
+    fn key_down_event(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char: key_char.map(Into::into),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn let_through() -> DispatchEventResult {
+        DispatchEventResult {
+            propagate: true,
+            default_prevented: false,
+        }
+    }
+
+    fn stopped() -> DispatchEventResult {
+        DispatchEventResult {
+            propagate: false,
+            default_prevented: false,
+        }
+    }
+
+    #[test]
+    fn an_unbound_character_is_typed() {
+        let input = key_down_event("a", Some("a"), Modifiers::none());
+        assert_eq!(typed_text(&input, Some(&let_through()), true), Some("a"));
+    }
+
+    #[test]
+    fn shift_types_the_shifted_character() {
+        let input = key_down_event("a", Some("A"), Modifiers::shift());
+        assert_eq!(typed_text(&input, Some(&let_through()), true), Some("A"));
+    }
+
+    #[test]
+    fn a_chord_types_nothing() {
+        let chords = [
+            Modifiers::control(),
+            Modifiers {
+                control: true,
+                shift: true,
+                ..Modifiers::none()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::none()
+            },
+            Modifiers {
+                platform: true,
+                ..Modifiers::none()
+            },
+        ];
+        for modifiers in chords {
+            let input = key_down_event("c", Some("c"), modifiers);
+            assert_eq!(
+                typed_text(&input, Some(&let_through()), true),
+                None,
+                "{modifiers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_the_app_stopped_types_nothing() {
+        let input = key_down_event("a", Some("a"), Modifiers::none());
+        assert_eq!(typed_text(&input, Some(&stopped()), true), None);
+    }
+
+    #[test]
+    fn a_press_with_no_input_handler_falls_through() {
+        let input = key_down_event("a", Some("a"), Modifiers::none());
+        assert_eq!(typed_text(&input, Some(&let_through()), false), None);
+    }
+
+    #[test]
+    fn a_press_with_no_callback_is_let_through() {
+        let input = key_down_event("a", Some("a"), Modifiers::none());
+        assert_eq!(typed_text(&input, None, true), Some("a"));
+    }
+
+    #[test]
+    fn only_key_down_types() {
+        let input = key_input(&key(
+            keymap::AKEYCODE_A,
+            AKEY_EVENT_ACTION_UP,
+            0,
+            'a' as u32,
+        ))
+        .expect("a key up");
+        assert_eq!(typed_text(&input, Some(&let_through()), true), None);
+    }
+
+    #[test]
+    fn space_types_a_space_from_the_key_event() {
+        let input = key_input(&key(
+            keymap::AKEYCODE_SPACE,
+            AKEY_EVENT_ACTION_DOWN,
+            0,
+            ' ' as u32,
+        ))
+        .expect("a key down");
+        assert_eq!(typed_text(&input, Some(&let_through()), true), Some(" "));
+    }
+
+    #[test]
+    fn enter_tab_and_backspace_fall_through_to_the_system() {
+        // The keymap gives these keys no key_char, so no text is typed for them.
+        for (key_code, unicode_char) in [
+            (keymap::AKEYCODE_ENTER, '\n'),
+            (keymap::AKEYCODE_TAB, '\t'),
+            (keymap::AKEYCODE_DEL, '\u{8}'),
+        ] {
+            let input = key_input(&key(
+                key_code,
+                AKEY_EVENT_ACTION_DOWN,
+                0,
+                unicode_char as u32,
+            ))
+            .expect("a key down");
+            assert_eq!(
+                typed_text(&input, Some(&let_through()), true),
+                None,
+                "key {key_code}"
+            );
+        }
     }
 }
