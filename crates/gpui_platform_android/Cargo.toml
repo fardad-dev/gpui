@@ -36,6 +36,7 @@ futures.workspace = true
 gpui.workspace = true
 gpui_renderer_wgpu.workspace = true
 jni.workspace = true
+libc.workspace = true
 log.workspace = true
 memmap2.workspace = true
 ndk.workspace = true

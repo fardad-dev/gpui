@@ -4,10 +4,9 @@
 mod application;
 mod dispatcher;
 mod display;
+mod events;
 mod fonts;
 mod jni;
-// The input code that uses the key map is not in this crate yet.
-#[allow(dead_code)]
 mod keymap;
 mod platform;
 mod window;
@@ -52,6 +51,11 @@ impl<T> CallbackSlot<T> {
         // An empty take still counts: it can withdraw a callback that is running.
         self.generation.set(self.generation.get().wrapping_add(1));
         self.value.borrow_mut().take()
+    }
+
+    /// Whether a callback is stored. A callback that is running is not stored.
+    pub(super) fn is_set(&self) -> bool {
+        self.value.borrow().is_some()
     }
 
     pub(super) fn with<R>(&self, callback: impl FnOnce(&mut T) -> R) -> Option<R> {

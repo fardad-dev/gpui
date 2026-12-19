@@ -5,8 +5,15 @@
 //! main-thread tasks, the activity's events and the window's frames on that
 //! thread.
 
-use super::{CallbackSlot, platform::AndroidPlatformState, window::AndroidWindowState};
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+use super::{
+    CallbackSlot, events, jni,
+    platform::AndroidPlatformState,
+    window::{AndroidWindowState, KeyOutcome},
+};
+use android_activity::{
+    AndroidApp, InputStatus, MainEvent, PollEvent,
+    input::{InputEvent, KeyEvent, MotionAction, MotionEvent},
+};
 use gpui::AppLifecyclePhase;
 use std::{
     cell::Cell,
@@ -72,6 +79,9 @@ pub(super) struct AndroidApplicationState {
     pub(super) memory_warning: CallbackSlot<Box<dyn FnMut()>>,
     /// The phase last reported to the app.
     last_phase: Cell<Option<AppLifecyclePhase>>,
+    /// Set by `InputAvailable`. The main loop drains the input queue after the
+    /// event poll, where GPUI may run.
+    input_pending: Cell<bool>,
     /// Set from `Resume` until `Pause`. The window draws only while resumed.
     resumed: Cell<bool>,
     /// Whether a frame callback is posted and has not fired yet.
@@ -130,6 +140,7 @@ pub(super) fn run(platform: &Rc<AndroidPlatformState>, on_finish_launching: Box<
             // A wake or a timeout needs only the work below.
             _ => {}
         });
+        drain_input(platform);
         launch_when_surface_exists(platform);
         platform.dispatcher.flush_main_thread_tasks();
         pump_frames(platform);
@@ -159,7 +170,7 @@ fn handle_main_event(platform: &Rc<AndroidPlatformState>, event: MainEvent<'_>) 
         });
     }
     match event {
-        MainEvent::InputAvailable => drain_input(&platform.app),
+        MainEvent::InputAvailable => platform.application.input_pending.set(true),
         MainEvent::InitWindow { .. } => attach_surface(platform),
         MainEvent::TerminateWindow { .. } => detach_surface(platform),
         MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
@@ -197,12 +208,84 @@ fn handle_main_event(platform: &Rc<AndroidPlatformState>, event: MainEvent<'_>) 
     }
 }
 
-/// Takes the queued input events. Input is not delivered to GPUI yet, so each
-/// event is reported as unhandled and the system keeps its default handling.
-fn drain_input(app: &AndroidApp) {
-    match app.input_events_iter() {
-        Ok(mut events) => while events.next(|_event| InputStatus::Unhandled) {},
+/// Dispatches the queued input events to the window. Runs after the event poll,
+/// because GPUI's input handlers run here and must not run inside the poll.
+///
+/// Each event is reported handled only when GPUI took it. The system gets the
+/// rest, so Back finishes the activity unless the app takes it.
+fn drain_input(platform: &Rc<AndroidPlatformState>) {
+    if !platform.application.input_pending.replace(false) {
+        return;
+    }
+    match platform.app.input_events_iter() {
+        Ok(mut events) => while events.next(|event| handle_input(platform, event)) {},
         Err(error) => log::debug!("no input queue to read: {error:?}"),
+    }
+}
+
+fn handle_input(platform: &Rc<AndroidPlatformState>, event: &InputEvent) -> InputStatus {
+    let Some(window) = platform.window() else {
+        return InputStatus::Unhandled;
+    };
+    let handled = match event {
+        InputEvent::MotionEvent(motion) => window.handle_motion(&motion_of(motion)),
+        InputEvent::KeyEvent(key) => match window.handle_key(&key_of(key)) {
+            KeyOutcome::Handled => true,
+            KeyOutcome::Unhandled => false,
+            KeyOutcome::Back => {
+                defer_window(platform, |window| window.notify_back());
+                true
+            }
+        },
+        _ => false,
+    };
+    if handled {
+        InputStatus::Handled
+    } else {
+        InputStatus::Unhandled
+    }
+}
+
+/// Reads a `MotionEvent` into the fields that touch input uses.
+fn motion_of(event: &MotionEvent) -> events::Motion {
+    let kind = match event.action() {
+        MotionAction::Down => events::MotionKind::Down,
+        MotionAction::PointerDown => events::MotionKind::PointerDown,
+        MotionAction::Move => events::MotionKind::Move,
+        MotionAction::PointerUp => events::MotionKind::PointerUp,
+        MotionAction::Up => events::MotionKind::Up,
+        MotionAction::Cancel => events::MotionKind::Cancel,
+        _ => events::MotionKind::Other,
+    };
+    let pointers = (0..event.pointer_count())
+        .map(|index| {
+            let pointer = event.pointer_at_index(index);
+            events::Pointer {
+                id: pointer.pointer_id(),
+                x: pointer.x(),
+                y: pointer.y(),
+            }
+        })
+        .collect();
+    events::Motion {
+        kind,
+        action_index: event.pointer_index(),
+        pointers,
+        event_time_ns: event.event_time(),
+    }
+}
+
+/// Reads a `KeyEvent` into the fields that key input uses.
+fn key_of(event: &KeyEvent) -> events::Key {
+    let action = u32::from(event.action()) as i32;
+    let key_code = u32::from(event.key_code()) as i32;
+    let meta_state = event.meta_state().0 as i32;
+    events::Key {
+        key_code,
+        action,
+        meta_state,
+        repeat_count: event.repeat_count(),
+        unicode_char: jni::key_unicode_char(key_code, action, meta_state),
     }
 }
 

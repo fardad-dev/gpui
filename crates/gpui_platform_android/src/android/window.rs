@@ -8,16 +8,17 @@
 use super::{
     CallbackSlot,
     display::{self, AndroidDisplay},
-    platform,
+    events::{self, Clock, Consumer, Key, KeyPresses, Motion, Touches},
+    keymap, platform,
 };
 use anyhow::{Context as _, Result};
 use futures::channel::oneshot;
 use gpui::{
     AnyWindowHandle, AppLifecyclePhase, Bounds, Capslock, DevicePixels, DispatchEventResult,
-    DrawOutcome, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    Scene, Size, TextInputConfiguration, TextInputStateChange, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowVisibility, size,
+    DrawOutcome, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowVisibility, size,
 };
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use ndk::native_window::NativeWindow;
@@ -76,6 +77,29 @@ pub(super) struct AndroidWindowState {
     resize_callback: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
     appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
     close_callback: CallbackSlot<Box<dyn FnOnce()>>,
+    /// The touches in progress, with the GPUI ids they were sent under.
+    touches: RefCell<Touches>,
+    /// The key presses in progress, and who took each one.
+    presses: RefCell<KeyPresses>,
+    modifiers: Cell<Modifiers>,
+    capslock: Cell<Capslock>,
+    /// The position of the last touch, in logical pixels.
+    mouse_position: Cell<Point<Pixels>>,
+    /// Whether the app handles the system back action.
+    back_enabled: Cell<bool>,
+    back_callback: CallbackSlot<Box<dyn FnMut()>>,
+}
+
+/// What became of a key event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyOutcome {
+    /// GPUI took the key, so the system does not see it.
+    Handled,
+    /// The system handles the key.
+    Unhandled,
+    /// The back action took the key. The app's back handler runs after the
+    /// input dispatch.
+    Back,
 }
 
 impl AndroidWindow {
@@ -114,6 +138,13 @@ impl AndroidWindow {
             resize_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
             close_callback: CallbackSlot::default(),
+            touches: RefCell::new(Touches::default()),
+            presses: RefCell::new(KeyPresses::default()),
+            modifiers: Cell::new(Modifiers::default()),
+            capslock: Cell::new(Capslock::default()),
+            mouse_position: Cell::new(Point::default()),
+            back_enabled: Cell::new(false),
+            back_callback: CallbackSlot::default(),
         };
         Ok(Self {
             state: Rc::new(state),
@@ -246,6 +277,97 @@ impl AndroidWindowState {
         }
     }
 
+    /// Dispatches the touches of one `MotionEvent` to GPUI. Returns whether GPUI
+    /// handled any of them.
+    pub(super) fn handle_motion(&self, motion: &Motion) -> bool {
+        let scale = self.scale_factor.get();
+        let touches = self
+            .touches
+            .borrow_mut()
+            .motion_events(motion, scale, &Clock::now());
+        let mut handled = false;
+        for event in touches {
+            self.mouse_position.set(event.position);
+            handled |= events::is_handled(self.dispatch(PlatformInput::Touch(event)));
+        }
+        handled
+    }
+
+    /// Dispatches a key event to GPUI, or routes it to the back action.
+    pub(super) fn handle_key(&self, key: &Key) -> KeyOutcome {
+        if events::is_system_key(key.key_code) {
+            return KeyOutcome::Unhandled;
+        }
+        self.sync_modifiers(key.meta_state);
+        match key.action {
+            keymap::AKEY_EVENT_ACTION_DOWN => self.key_down(key),
+            keymap::AKEY_EVENT_ACTION_UP => self.key_up(key),
+            _ => KeyOutcome::Unhandled,
+        }
+    }
+
+    fn key_down(&self, key: &Key) -> KeyOutcome {
+        let held_by = self.presses.borrow().held_by(key.key_code);
+        let available = self.back_enabled.get() && self.back_callback.is_set();
+        if events::back_action_takes(key.key_code, key.repeat_count, available, held_by) {
+            self.presses
+                .borrow_mut()
+                .press(key.key_code, Some(Consumer::BackAction));
+            return KeyOutcome::Handled;
+        }
+        let Some(input) = events::key_input(key) else {
+            return KeyOutcome::Unhandled;
+        };
+        let consumer = events::is_handled(self.dispatch(input)).then_some(Consumer::Gpui);
+        if self.presses.borrow_mut().press(key.key_code, consumer) {
+            KeyOutcome::Unhandled
+        } else {
+            KeyOutcome::Handled
+        }
+    }
+
+    fn key_up(&self, key: &Key) -> KeyOutcome {
+        let consumer = self.presses.borrow_mut().release(key.key_code);
+        if consumer == Some(Consumer::BackAction) {
+            return KeyOutcome::Back;
+        }
+        // GPUI saw the key-down, or the system did, so the key-up goes the same way.
+        if let Some(input) = events::key_input(key) {
+            self.dispatch(input);
+        }
+        if consumer.is_some() {
+            KeyOutcome::Handled
+        } else {
+            KeyOutcome::Unhandled
+        }
+    }
+
+    /// Runs the app's back handler. Called outside the input dispatch.
+    pub(super) fn notify_back(&self) {
+        self.back_callback.with(|callback| callback());
+    }
+
+    /// Sends a modifier change to GPUI before the key event that caused it.
+    fn sync_modifiers(&self, meta_state: i32) {
+        let modifiers = keymap::android_meta_to_modifiers(meta_state);
+        let capslock = Capslock {
+            on: keymap::android_meta_caps_lock(meta_state),
+        };
+        if modifiers == self.modifiers.get() && capslock == self.capslock.get() {
+            return;
+        }
+        self.modifiers.set(modifiers);
+        self.capslock.set(capslock);
+        self.dispatch(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers,
+            capslock,
+        }));
+    }
+
+    fn dispatch(&self, input: PlatformInput) -> Option<DispatchEventResult> {
+        self.input_callback.with(|callback| callback(input))
+    }
+
     fn surface(&self) -> Option<Surface> {
         self.native_window.borrow().clone().map(Surface)
     }
@@ -343,17 +465,15 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        // Pointer input is not delivered yet.
-        Point::default()
+        self.state.mouse_position.get()
     }
 
     fn modifiers(&self) -> Modifiers {
-        // Key input is not delivered yet.
-        Modifiers::default()
+        self.state.modifiers.get()
     }
 
     fn capslock(&self) -> Capslock {
-        Capslock { on: false }
+        self.state.capslock.get()
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -500,6 +620,14 @@ impl PlatformWindow for AndroidWindow {
 
     fn text_input_state_changed(&self, _change: TextInputStateChange) {
         // Text input is connected in a later change.
+    }
+
+    fn set_back_handler(&self, callback: Box<dyn FnMut()>) {
+        self.state.back_callback.set(callback);
+    }
+
+    fn set_back_enabled(&self, enabled: bool) {
+        self.state.back_enabled.set(enabled);
     }
 
     fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {

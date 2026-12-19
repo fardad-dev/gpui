@@ -7,8 +7,6 @@ use gpui::{Keystroke, Modifiers};
 
 // ── Android meta-state flags (from <android/input.h>) ────────────────────────
 
-/// No meta keys pressed.
-pub(crate) const AMETA_NONE: i32 = 0;
 /// Shift key is pressed.
 pub(crate) const AMETA_SHIFT_ON: i32 = 0x01;
 /// Alt key is pressed.
@@ -25,9 +23,6 @@ pub(crate) const AMETA_FUNCTION_ON: i32 = 0x08;
 // ── Android key codes (from <android/keycodes.h>) ────────────────────────────
 // Only the subset GPUI maps is listed here.
 
-pub(crate) const AKEYCODE_UNKNOWN: i32 = 0;
-pub(crate) const AKEYCODE_SOFT_LEFT: i32 = 1;
-pub(crate) const AKEYCODE_SOFT_RIGHT: i32 = 2;
 pub(crate) const AKEYCODE_HOME: i32 = 3;
 pub(crate) const AKEYCODE_BACK: i32 = 4;
 pub(crate) const AKEYCODE_0: i32 = 7;
@@ -149,8 +144,6 @@ pub(crate) const AKEYCODE_MENU: i32 = 82;
 pub(crate) const AKEY_EVENT_ACTION_DOWN: i32 = 0;
 /// `AKEY_EVENT_ACTION_UP`
 pub(crate) const AKEY_EVENT_ACTION_UP: i32 = 1;
-/// `AKEY_EVENT_ACTION_MULTIPLE`, used for character repeat.
-pub(crate) const AKEY_EVENT_ACTION_MULTIPLE: i32 = 2;
 
 // ── Conversion helpers ───────────────────────────────────────────────────────
 
@@ -315,10 +308,11 @@ pub(crate) fn android_key_to_keystroke(
     let key = android_keycode_to_key(key_code)?;
     let modifiers = android_meta_to_modifiers(meta_state);
 
-    // Determine the character representation.
+    // Determine the character representation. Without a character from the
+    // system, a Ctrl or Cmd chord has no text, so it gets none from the key name.
     let key_char = if unicode_char != 0 {
         char::from_u32(unicode_char).map(|c| c.to_string())
-    } else if key.len() == 1 {
+    } else if key.len() == 1 && !modifiers.control && !modifiers.platform {
         // For single-character keys, derive the character from the key name,
         // applying shift to letters.
         let ch = key.chars().next().unwrap();
@@ -336,27 +330,6 @@ pub(crate) fn android_key_to_keystroke(
         key,
         key_char,
     })
-}
-
-/// Builds a [`Keystroke`] for one character of software-keyboard text.
-///
-/// Software keyboards deliver text as strings rather than key events, so this
-/// creates a keystroke for a single character.
-pub(crate) fn character_to_keystroke(c: char) -> Keystroke {
-    Keystroke {
-        modifiers: Modifiers::default(),
-        key: c.to_lowercase().to_string(),
-        key_char: Some(c.to_string()),
-    }
-}
-
-/// Builds a backspace [`Keystroke`].
-pub(crate) fn backspace_keystroke() -> Keystroke {
-    Keystroke {
-        modifiers: Modifiers::default(),
-        key: "backspace".to_string(),
-        key_char: None,
-    }
 }
 
 /// The keyboard layout of an Android input device.
@@ -388,7 +361,7 @@ mod tests {
 
     #[test]
     fn meta_to_modifiers_none() {
-        let m = android_meta_to_modifiers(AMETA_NONE);
+        let m = android_meta_to_modifiers(0);
         assert!(!m.control);
         assert!(!m.alt);
         assert!(!m.shift);
@@ -419,7 +392,7 @@ mod tests {
 
     #[test]
     fn caps_lock_detection() {
-        assert!(!android_meta_caps_lock(AMETA_NONE));
+        assert!(!android_meta_caps_lock(0));
         assert!(android_meta_caps_lock(AMETA_CAPS_LOCK_ON));
         assert!(android_meta_caps_lock(AMETA_CAPS_LOCK_ON | AMETA_SHIFT_ON));
     }
@@ -508,7 +481,7 @@ mod tests {
     #[test]
     fn unknown_keycode_is_none() {
         assert_eq!(android_keycode_to_key(99999), None);
-        assert_eq!(android_keycode_to_key(AKEYCODE_UNKNOWN), None);
+        assert_eq!(android_keycode_to_key(0), None);
     }
 
     #[test]
@@ -521,7 +494,7 @@ mod tests {
 
     #[test]
     fn keystroke_from_key_event() {
-        let ks = android_key_to_keystroke(AKEYCODE_A, AMETA_NONE, 0).unwrap();
+        let ks = android_key_to_keystroke(AKEYCODE_A, 0, 0).unwrap();
         assert_eq!(ks.key, "a");
         assert_eq!(ks.key_char, Some("a".to_string()));
         assert!(!ks.modifiers.shift);
@@ -540,11 +513,13 @@ mod tests {
         let ks = android_key_to_keystroke(AKEYCODE_C, AMETA_CTRL_ON, 0).unwrap();
         assert_eq!(ks.key, "c");
         assert!(ks.modifiers.control);
+        // A chord types no text, so the key name is not used as the character.
+        assert_eq!(ks.key_char, None);
     }
 
     #[test]
     fn keystroke_enter() {
-        let ks = android_key_to_keystroke(AKEYCODE_ENTER, AMETA_NONE, 0).unwrap();
+        let ks = android_key_to_keystroke(AKEYCODE_ENTER, 0, 0).unwrap();
         assert_eq!(ks.key, "enter");
         assert_eq!(ks.key_char, None);
     }
@@ -552,7 +527,7 @@ mod tests {
     #[test]
     fn keystroke_with_unicode_char() {
         // A key that produces 'é'.
-        let ks = android_key_to_keystroke(AKEYCODE_E, AMETA_NONE, 'é' as u32).unwrap();
+        let ks = android_key_to_keystroke(AKEYCODE_E, 0, 'é' as u32).unwrap();
         assert_eq!(ks.key, "e");
         assert_eq!(ks.key_char, Some("é".to_string()));
     }
@@ -561,20 +536,6 @@ mod tests {
     fn keystroke_modifier_only_returns_none() {
         assert!(android_key_to_keystroke(AKEYCODE_SHIFT_LEFT, AMETA_SHIFT_ON, 0).is_none());
         assert!(android_key_to_keystroke(AKEYCODE_CTRL_LEFT, AMETA_CTRL_ON, 0).is_none());
-    }
-
-    #[test]
-    fn character_to_keystroke_basic() {
-        let ks = character_to_keystroke('h');
-        assert_eq!(ks.key, "h");
-        assert_eq!(ks.key_char, Some("h".to_string()));
-    }
-
-    #[test]
-    fn backspace_keystroke_has_no_char() {
-        let ks = backspace_keystroke();
-        assert_eq!(ks.key, "backspace");
-        assert_eq!(ks.key_char, None);
     }
 
     #[test]
