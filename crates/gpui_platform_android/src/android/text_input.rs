@@ -962,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_replacement_of_a_range_keeps_the_rest() {
-        let mut field = FakeField::new("teh cat", 7..7);
+        let mut field = FakeField::new("one cat", 7..7);
         apply(
             &mut field,
             &Edit::Replace {
