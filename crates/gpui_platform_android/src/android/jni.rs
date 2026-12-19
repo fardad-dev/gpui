@@ -8,8 +8,8 @@
 use super::application;
 use anyhow::{Context as _, Result};
 use jni::{
-    Env, JavaVM,
-    objects::{JObject, JString},
+    Env, JavaVM, jni_sig, jni_str,
+    objects::{JObject, JString, JValue},
 };
 
 /// Runs `f` on the calling thread with an attached JNI environment and the
@@ -34,6 +34,33 @@ pub(super) fn with_activity<T>(
             anyhow::Error::new(error)
         })
     })
+}
+
+/// The character that a key produces with `meta_state`, from
+/// `KeyEvent.getUnicodeChar`. Zero when the key produces none or the call
+/// fails. `action` is the `AKEY_EVENT_ACTION_*` of the event.
+pub(super) fn key_unicode_char(key_code: i32, action: i32, meta_state: i32) -> u32 {
+    let produced = with_activity(|env, _activity| {
+        let event = env.new_object(
+            jni_str!("android/view/KeyEvent"),
+            jni_sig!("(II)V"),
+            &[JValue::Int(action), JValue::Int(key_code)],
+        )?;
+        env.call_method(
+            &event,
+            jni_str!("getUnicodeChar"),
+            jni_sig!("(I)I"),
+            &[JValue::Int(meta_state)],
+        )?
+        .i()
+    });
+    match produced {
+        Ok(character) => u32::try_from(character).unwrap_or(0),
+        Err(error) => {
+            log::debug!("no unicode character for key {key_code}: {error:#}");
+            0
+        }
+    }
 }
 
 /// Copies a Java string into a Rust string.
