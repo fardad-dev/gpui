@@ -11,9 +11,10 @@ use super::{
     fonts,
     jni::{java_string, with_activity},
     keymap::AndroidKeyboardLayout,
+    window::{AndroidWindow, AndroidWindowState},
 };
 use android_activity::AndroidApp;
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
@@ -21,14 +22,16 @@ use gpui::{
     PlatformInfo, PlatformKeyboardLayout, PlatformTarget, PlatformTextSystem, PlatformWindow, Task,
     WindowAppearance, WindowParams,
 };
+use gpui_renderer_wgpu::GpuContext;
 use jni::{
     Env, jni_sig, jni_str,
     objects::{JObject, JValue},
     strings::JNIStr,
 };
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -51,6 +54,11 @@ pub(super) struct AndroidPlatformState {
     text_system: Arc<dyn PlatformTextSystem>,
     pub(super) application: AndroidApplicationState,
     displays_changed: CallbackSlot<Box<dyn FnMut()>>,
+    /// The wgpu instance, adapter and device. The window's renderer creates
+    /// them with its first surface and shares them with later renderers.
+    gpu_context: GpuContext,
+    /// The activity's one window, while GPUI holds it.
+    window: RefCell<Weak<AndroidWindowState>>,
 }
 
 impl AndroidPlatform {
@@ -65,6 +73,8 @@ impl AndroidPlatform {
             text_system: fonts::text_system(),
             application: AndroidApplicationState::default(),
             displays_changed: CallbackSlot::default(),
+            gpu_context: Rc::new(RefCell::new(None)),
+            window: RefCell::new(Weak::new()),
         }))
     }
 
@@ -72,11 +82,30 @@ impl AndroidPlatform {
     /// after the activity starts, so there is no display before that.
     fn display(&self) -> Option<AndroidDisplay> {
         let window = self.0.app.native_window()?;
-        let density_dpi = density_dpi().unwrap_or_else(|error| {
-            log::warn!("failed to read the display density: {error:#}");
-            0
-        });
-        Some(AndroidDisplay::from_window(&window, density_dpi))
+        Some(AndroidDisplay::from_window(&window, density_dpi()))
+    }
+}
+
+impl AndroidPlatformState {
+    /// The activity's window, while GPUI holds it.
+    pub(super) fn window(&self) -> Option<Rc<AndroidWindowState>> {
+        self.window.borrow().upgrade()
+    }
+
+    /// Opens the activity's window on its current surface. The surface exists
+    /// once the first `InitWindow` has been handled, which is when the launch
+    /// callback runs. A second window is refused while the first one is open.
+    fn open_window(&self, handle: AnyWindowHandle) -> Result<Box<dyn PlatformWindow>> {
+        if self.window.borrow().strong_count() > 0 {
+            bail!("the Android activity has one window, and it is already open");
+        }
+        let native_window = self
+            .app
+            .native_window()
+            .context("the activity has no window surface yet")?;
+        let window = AndroidWindow::new(handle, native_window, self.gpu_context.clone())?;
+        *self.window.borrow_mut() = Rc::downgrade(&window.state);
+        Ok(Box::new(window))
     }
 }
 
@@ -140,27 +169,24 @@ impl Platform for AndroidPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        // The platform does not track windows yet.
-        None
+        self.0
+            .window()
+            .filter(|window| window.is_active())
+            .map(|window| window.handle)
     }
 
     fn open_window(
         &self,
-        _handle: AnyWindowHandle,
+        handle: AnyWindowHandle,
+        // The window fills the activity's surface, so the requested bounds
+        // and the window kind do not apply.
         _options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        Err(anyhow!("opening windows is not supported on Android yet"))
+        self.0.open_window(handle)
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        match night_mode_enabled() {
-            Ok(true) => WindowAppearance::Dark,
-            Ok(false) => WindowAppearance::Light,
-            Err(error) => {
-                log::warn!("failed to read the night mode: {error:#}");
-                WindowAppearance::Light
-            }
-        }
+        system_appearance()
     }
 
     fn open_url(&self, url: &str) {
@@ -373,8 +399,28 @@ fn night_mode_enabled() -> Result<bool> {
     })
 }
 
+/// The system's appearance, from the night mode. Light when it cannot be read.
+pub(super) fn system_appearance() -> WindowAppearance {
+    match night_mode_enabled() {
+        Ok(true) => WindowAppearance::Dark,
+        Ok(false) => WindowAppearance::Light,
+        Err(error) => {
+            log::warn!("failed to read the night mode: {error:#}");
+            WindowAppearance::Light
+        }
+    }
+}
+
 /// The display density in dots per inch, from `DisplayMetrics.densityDpi`.
-fn density_dpi() -> Result<i32> {
+/// Zero when it cannot be read, which selects the baseline density.
+pub(super) fn density_dpi() -> i32 {
+    read_density_dpi().unwrap_or_else(|error| {
+        log::warn!("failed to read the display density: {error:#}");
+        0
+    })
+}
+
+fn read_density_dpi() -> Result<i32> {
     with_activity(|env, activity| {
         let resources = resources(env, activity)?;
         let metrics = call_object(

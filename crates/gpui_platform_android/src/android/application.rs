@@ -2,15 +2,28 @@
 //!
 //! `android-activity` calls the app's `android_main` on a thread that owns the
 //! activity's looper. [`init`] stores the activity, and [`run`] drives GPUI's
-//! main-thread tasks and the activity's events on that thread.
+//! main-thread tasks, the activity's events and the window's frames on that
+//! thread.
 
-use super::{CallbackSlot, platform::AndroidPlatformState};
-use android_activity::{AndroidApp, MainEvent, PollEvent};
+use super::{CallbackSlot, platform::AndroidPlatformState, window::AndroidWindowState};
+use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use gpui::AppLifecyclePhase;
-use std::{cell::Cell, rc::Rc, sync::OnceLock};
+use std::{
+    cell::Cell,
+    ffi::{c_long, c_void},
+    ptr,
+    rc::Rc,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// The app's `AndroidApp`, stored by [`init`].
-static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+static ANDROID_APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
+
+/// Set by [`on_vsync`] when a vsync arrives. The main loop takes it.
+static VSYNC_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Stores the `AndroidApp` that the Android platform runs on.
 ///
@@ -24,35 +37,45 @@ static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
 /// }
 /// ```
 ///
-/// The backend supports one activity per process. A second call panics, because
-/// the stored app would still be the activity that the system destroyed.
-///
-/// # Panics
-///
-/// Panics if called more than once.
+/// Android recreates the activity in the same process after some
+/// configuration changes, which runs `android_main` again. Each call replaces
+/// the stored app. A platform keeps the app it was created with, so a run in
+/// progress is not affected.
 pub fn init(app: AndroidApp) {
-    if ANDROID_APP.set(app).is_err() {
-        panic!(
-            "gpui_platform_android::init was called twice; the Android backend supports one activity per process"
-        );
-    }
+    set_app(&ANDROID_APP, app);
 }
 
 /// The app stored by [`init`], if it has been called.
-pub(super) fn app() -> Option<&'static AndroidApp> {
-    ANDROID_APP.get()
+pub(super) fn app() -> Option<AndroidApp> {
+    get_app(&ANDROID_APP)
+}
+
+/// Stores `app` in `slot`, replacing the value stored before.
+fn set_app<T>(slot: &Mutex<Option<T>>, app: T) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(app);
+}
+
+/// A copy of the value stored in `slot`.
+fn get_app<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Lifecycle state of the application. Its callbacks run on the main thread.
 #[derive(Default)]
 pub(super) struct AndroidApplicationState {
     running: Cell<bool>,
+    /// Whether the launch callback has run.
+    launched: Cell<bool>,
     finish_launching: CallbackSlot<Box<dyn FnOnce()>>,
     pub(super) quit: CallbackSlot<Box<dyn FnMut() -> bool>>,
     pub(super) app_lifecycle: CallbackSlot<Box<dyn FnMut(AppLifecyclePhase)>>,
     pub(super) memory_warning: CallbackSlot<Box<dyn FnMut()>>,
     /// The phase last reported to the app.
     last_phase: Cell<Option<AppLifecyclePhase>>,
+    /// Set from `Resume` until `Pause`. The window draws only while resumed.
+    resumed: Cell<bool>,
+    /// Whether a frame callback is posted and has not fired yet.
+    frame_callback_posted: Cell<bool>,
     exit_requested: Cell<bool>,
 }
 
@@ -86,8 +109,10 @@ impl AndroidApplicationState {
 
 /// Runs the main loop until the activity is destroyed.
 ///
-/// The launch callback runs once, before the first wait. Each wake runs the
-/// events that the activity delivered and then GPUI's main-thread tasks.
+/// The launch callback runs after the first `InitWindow`, once the activity
+/// has a window surface, so `open_window` can always create the renderer.
+/// Each wake handles the activity's events, runs GPUI's main-thread tasks, and
+/// then draws the window's next frame if a vsync has arrived.
 pub(super) fn run(platform: &Rc<AndroidPlatformState>, on_finish_launching: Box<dyn FnOnce()>) {
     assert!(
         !platform.application.running.replace(true),
@@ -97,41 +122,132 @@ pub(super) fn run(platform: &Rc<AndroidPlatformState>, on_finish_launching: Box<
         .application
         .finish_launching
         .set(on_finish_launching);
-    platform.application.run_launch_callback();
     platform.dispatcher.flush_main_thread_tasks();
 
     while !platform.application.exit_requested.get() {
         platform.app.poll_events(None, |event| match event {
             PollEvent::Main(event) => handle_main_event(platform, event),
-            // A wake or a timeout needs only the task flush below.
+            // A wake or a timeout needs only the work below.
             _ => {}
         });
+        launch_when_surface_exists(platform);
         platform.dispatcher.flush_main_thread_tasks();
+        pump_frames(platform);
     }
     log::info!("the Android main loop has exited");
 }
 
-/// Handles one activity event. Lifecycle, memory and exit updates go to the
-/// foreground executor, so GPUI changes only between events.
+/// Runs the launch callback once the activity has a window surface.
+fn launch_when_surface_exists(platform: &AndroidPlatformState) {
+    if platform.application.launched.get() || platform.app.native_window().is_none() {
+        return;
+    }
+    platform.application.launched.set(true);
+    platform.application.run_launch_callback();
+}
+
+/// Handles one activity event. The surface and the lifecycle flags change
+/// here. GPUI is notified after the handler returns, so GPUI never runs inside
+/// the event poll.
 fn handle_main_event(platform: &Rc<AndroidPlatformState>, event: MainEvent<'_>) {
     if let Some(phase) = lifecycle_phase(&event) {
         defer(platform, move |state| {
-            state.application.notify_app_lifecycle(phase)
+            state.application.notify_app_lifecycle(phase);
+            if let Some(window) = state.window() {
+                window.notify_app_phase(phase);
+            }
         });
     }
     match event {
+        MainEvent::InputAvailable => drain_input(&platform.app),
+        MainEvent::InitWindow { .. } => attach_surface(platform),
+        MainEvent::TerminateWindow { .. } => detach_surface(platform),
+        MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
+            geometry_changed(platform)
+        }
+        MainEvent::ConfigChanged { .. } => {
+            geometry_changed(platform);
+            if let Some(window) = platform.window() {
+                if window.refresh_appearance() {
+                    defer_window(platform, |window| window.notify_appearance_changed());
+                }
+            }
+        }
+        MainEvent::RedrawNeeded { .. } => {
+            if let Some(window) = platform.window() {
+                window.request_full_frame();
+            }
+        }
         MainEvent::LowMemory => defer(platform, |state| state.application.notify_memory_warning()),
-        MainEvent::Destroy => defer(platform, |state| state.application.notify_quit()),
+        MainEvent::Resume { .. } => platform.application.resumed.set(true),
+        MainEvent::Pause => platform.application.resumed.set(false),
+        MainEvent::Destroy => {
+            detach_surface(platform);
+            defer(platform, |state| {
+                if let Some(window) = state.window() {
+                    window.notify_close();
+                }
+                state.application.notify_quit();
+            });
+        }
         // Lifecycle events were handled above.
-        MainEvent::Start
-        | MainEvent::Resume { .. }
-        | MainEvent::GainedFocus
-        | MainEvent::Pause
-        | MainEvent::LostFocus
-        | MainEvent::Stop => {}
+        MainEvent::Start | MainEvent::GainedFocus | MainEvent::LostFocus | MainEvent::Stop => {}
         MainEvent::SaveState { .. } => log::debug!("saving instance state is not supported yet"),
-        event => platform.window_event(&event),
+        event => log::debug!("activity event not handled yet: {event:?}"),
     }
+}
+
+/// Takes the queued input events. Input is not delivered to GPUI yet, so each
+/// event is reported as unhandled and the system keeps its default handling.
+fn drain_input(app: &AndroidApp) {
+    match app.input_events_iter() {
+        Ok(mut events) => while events.next(|_event| InputStatus::Unhandled) {},
+        Err(error) => log::debug!("no input queue to read: {error:?}"),
+    }
+}
+
+/// `InitWindow`: attaches the new surface to the window. Without a window the
+/// launch callback opens one on this surface.
+fn attach_surface(platform: &Rc<AndroidPlatformState>) {
+    let (Some(window), Some(native_window)) = (platform.window(), platform.app.native_window())
+    else {
+        return;
+    };
+    if let Err(error) = window.attach_surface(native_window) {
+        log::error!("failed to attach the window surface: {error:#}");
+    }
+    geometry_changed(platform);
+}
+
+/// `TerminateWindow`: releases the surface. The renderer and its atlas stay.
+fn detach_surface(platform: &AndroidPlatformState) {
+    if let Some(window) = platform.window() {
+        window.detach_surface();
+    }
+}
+
+/// Re-reads the surface size and density after a change, and tells GPUI about
+/// a new size.
+fn geometry_changed(platform: &Rc<AndroidPlatformState>) {
+    let Some(window) = platform.window() else {
+        return;
+    };
+    if window.refresh_geometry() {
+        defer_window(platform, |window| window.notify_resize());
+    }
+}
+
+/// Runs `update` with the window after the event handler returns, if the
+/// window still exists.
+fn defer_window(
+    platform: &Rc<AndroidPlatformState>,
+    update: impl FnOnce(&AndroidWindowState) + 'static,
+) {
+    defer(platform, move |state| {
+        if let Some(window) = state.window() {
+            update(&window);
+        }
+    });
 }
 
 /// The lifecycle phase that an activity event moves to, if it moves one.
@@ -161,12 +277,59 @@ fn defer(
         .detach();
 }
 
-impl AndroidPlatformState {
-    /// Window and input events. The window code handles them once it exists;
-    /// until then they are only logged.
-    fn window_event(&self, event: &MainEvent<'_>) {
-        log::debug!("window event not handled yet: {event:?}");
+/// Runs the window's frame when a vsync has arrived, then posts the callback
+/// for the next vsync while frames are wanted.
+///
+/// Frames are wanted while the activity is resumed and the window has a
+/// surface. Stopping the posts when either ends leaves no work for the
+/// looper.
+fn pump_frames(platform: &AndroidPlatformState) {
+    let application = &platform.application;
+    if VSYNC_PENDING.swap(false, Ordering::Acquire) {
+        application.frame_callback_posted.set(false);
+        if frames_wanted(platform) {
+            if let Some(window) = platform.window() {
+                window.request_frame();
+            }
+        }
     }
+    if !application.frame_callback_posted.get() && frames_wanted(platform) {
+        post_frame_callback(application);
+    }
+}
+
+fn frames_wanted(platform: &AndroidPlatformState) -> bool {
+    platform.application.resumed.get()
+        && platform.window().is_some_and(|window| window.has_surface())
+}
+
+/// Posts [`on_vsync`] for the next vsync of this thread's choreographer.
+///
+/// The choreographer is created for the looper of the thread that calls it.
+/// That looper is the one [`AndroidApp::poll_events`] waits on, so the callback
+/// wakes the loop.
+fn post_frame_callback(application: &AndroidApplicationState) {
+    // SAFETY: the main loop calls this on the thread that owns the activity's
+    // looper, so the call returns that thread's choreographer. It stays valid
+    // for the thread's lifetime.
+    let choreographer = unsafe { ndk_sys::AChoreographer_getInstance() };
+    if choreographer.is_null() {
+        log::error!("the main thread has no choreographer; the window will not draw");
+        return;
+    }
+    // SAFETY: `choreographer` is the non-null choreographer of this thread.
+    // `on_vsync` takes no data, so the null data pointer is never read.
+    unsafe {
+        ndk_sys::AChoreographer_postFrameCallback(choreographer, Some(on_vsync), ptr::null_mut())
+    };
+    application.frame_callback_posted.set(true);
+}
+
+/// The frame callback. It runs on the main thread, inside the looper's poll,
+/// so it only records the vsync. The poll then returns to the loop, which
+/// draws the frame.
+unsafe extern "C" fn on_vsync(_frame_time_nanos: c_long, _data: *mut c_void) {
+    VSYNC_PENDING.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -190,6 +353,15 @@ mod tests {
         state.run_launch_callback();
         assert_eq!(launches.get(), 1);
         assert!(state.memory_warning.take().is_some());
+    }
+
+    #[test]
+    fn stored_app_is_replaced_by_a_later_init() {
+        let slot = Mutex::new(None);
+        assert_eq!(get_app(&slot), None::<u32>);
+        set_app(&slot, 1);
+        set_app(&slot, 2);
+        assert_eq!(get_app(&slot), Some(2));
     }
 
     #[test]

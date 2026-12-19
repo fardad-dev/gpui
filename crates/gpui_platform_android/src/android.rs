@@ -1,5 +1,5 @@
 //! Android implementation details: the entry point and main loop, the platform,
-//! its JNI access, system fonts, task dispatch and displays.
+//! its JNI access, system fonts, task dispatch, displays and the window.
 
 mod application;
 mod dispatcher;
@@ -10,6 +10,7 @@ mod jni;
 #[allow(dead_code)]
 mod keymap;
 mod platform;
+mod window;
 
 pub use application::init;
 pub use dispatcher::AndroidDispatcher;
@@ -77,5 +78,5 @@ pub fn current_platform(_headless: bool) -> Rc<dyn Platform> {
     let app = application::app().expect(
         "gpui_platform_android: call gpui_platform_android::init(app) from android_main before creating the platform",
     );
-    Rc::new(AndroidPlatform::new(app.clone()))
+    Rc::new(AndroidPlatform::new(app))
 }

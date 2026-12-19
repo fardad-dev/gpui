@@ -63,6 +63,7 @@ accesskit_macos = "0.27.3"
 accesskit_unix = "0.24"
 accesskit_windows = "0.35"
 android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
 anyhow = "1.0.86"
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"] }
 async-channel = { version = "2.5", default-features = false }
@@ -114,6 +115,7 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 mach2 = "0.8"
 memmap2 = "0.9"
 ndk = { version = "0.9", features = ["nativewindow"] }
+ndk-sys = "0.6"
 notify-rust = "4"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAlert", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColor", "NSControl", "NSCursor", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScroller", "NSTrackingArea", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation"] }
