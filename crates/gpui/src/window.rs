@@ -11204,6 +11204,9 @@ mod tests {
 
             // A finger lands on the control at the top of the list while it coasts.
             coasting_touch(window, cx, TouchId(2), TouchPhase::Started, 100., 0);
+            // A 1 px first movement is only the catch's origin: nothing scrolls
+            // for it, and the move after it starts the pan.
+            coasting_touch(window, cx, TouchId(2), TouchPhase::Moved, 101., 0);
             coasting_touch(window, cx, TouchId(2), TouchPhase::Moved, 120., 0);
             coasting_touch(window, cx, TouchId(2), TouchPhase::Ended, 120., 0);
 
@@ -11216,6 +11219,7 @@ mod tests {
                     "scroll Started",
                     "drag Started",
                     "scroll Ended",
+                    "drag Moved",
                     "drag Moved",
                     "drag Ended",
                 ]
