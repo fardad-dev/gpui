@@ -19,7 +19,7 @@ use android_activity::AndroidApp;
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::oneshot;
 use gpui::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
+    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, OperatingSystem, PathPromptOptions, Platform, PlatformDisplay,
     PlatformInfo, PlatformKeyboardLayout, PlatformTarget, PlatformTextSystem, PlatformWindow, Task,
     WindowAppearance, WindowParams,
@@ -145,6 +145,12 @@ impl Platform for AndroidPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         application::run(&self.0, on_finish_launching);
+    }
+
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // Closing the last window finishes the activity, as `quit` does. This is
+        // what the default quit mode did on Android before the method existed.
+        true
     }
 
     fn quit(&self) {
@@ -321,7 +327,9 @@ impl Platform for AndroidPlatform {
         true
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        // Android has only the standard clipboard, so no other kind exists here.
+        let ClipboardKind::Standard = kind;
         match read_clipboard_text() {
             Ok(text) => text.map(ClipboardItem::new_string),
             Err(error) => {
@@ -331,7 +339,8 @@ impl Platform for AndroidPlatform {
         }
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         // Only text reaches the system clipboard. An image-only item would
         // otherwise replace the clipboard's text with nothing.
         match item.text() {

@@ -78,6 +78,7 @@ pub(super) struct AndroidWindowState {
     request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_callback: CallbackSlot<Box<dyn FnMut(bool)>>,
+    hover_status_callback: CallbackSlot<Box<dyn FnMut(bool)>>,
     visibility_callback: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
     resize_callback: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
     appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
@@ -146,6 +147,7 @@ impl AndroidWindow {
             request_frame_callback: CallbackSlot::default(),
             input_callback: CallbackSlot::default(),
             active_status_callback: CallbackSlot::default(),
+            hover_status_callback: CallbackSlot::default(),
             visibility_callback: CallbackSlot::default(),
             resize_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
@@ -297,6 +299,8 @@ impl AndroidWindowState {
 
     fn set_active(&self, active: bool) {
         if self.active.replace(active) != active {
+            // Hover follows activation. Update it first so activation observers see both change.
+            self.hover_status_callback.with(|callback| callback(active));
             self.active_status_callback
                 .with(|callback| callback(active));
         }
@@ -611,7 +615,8 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        false
+        // The backend doesn't track the pointer, so hover follows activation.
+        self.state.is_active()
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -662,8 +667,8 @@ impl PlatformWindow for AndroidWindow {
         self.state.visibility_callback.set(callback);
     }
 
-    fn on_hover_status_change(&self, _callback: Box<dyn FnMut(bool)>) {
-        // Phones have no pointer hover, so the callback is never called.
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.state.hover_status_callback.set(callback);
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
