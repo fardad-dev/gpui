@@ -1100,6 +1100,19 @@ fn font_trait(traits: &CTFontTraits, key: CFStringRef) -> Option<f64> {
     traits.find(key).and_then(|value| trait_value(&value))
 }
 
+/// Whether the weight, width and slant are all CFNumbers, the only type font-kit's
+/// `Font::properties()` reads without panicking. It gets the italic flag from
+/// `CTFontGetSymbolicTraits`, not from the dictionary, so the symbolic trait does not matter here.
+fn has_number_traits(traits: &CTFontTraits) -> bool {
+    // SAFETY: Core Text's trait keys are constant strings.
+    let keys = unsafe { [kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait] };
+    keys.into_iter().all(|key| {
+        traits
+            .find(key)
+            .is_some_and(|value| value.downcast::<CFNumber>().is_some())
+    })
+}
+
 /// A font's properties, as font-kit's `Font::properties()` gives them. font-kit reads the traits only
 /// as CFNumbers and unwraps the downcast, which panics on a CFBoolean, so a font with one is read here
 /// with [`font_trait`] and the same tables. A font whose width, weight and slant are all CFNumbers
@@ -1107,15 +1120,7 @@ fn font_trait(traits: &CTFontTraits, key: CFStringRef) -> Option<f64> {
 fn font_properties(font: &FontKitFont) -> Properties {
     let native_font = font.native_font();
     let traits = native_font.all_traits();
-    // SAFETY: Core Text's trait keys are constant strings.
-    let (weight_key, width_key, slant_key) =
-        unsafe { (kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait) };
-    let all_numbers = [weight_key, width_key, slant_key].into_iter().all(|key| {
-        traits
-            .find(key)
-            .is_some_and(|value| value.downcast::<CFNumber>().is_some())
-    });
-    if all_numbers {
+    if has_number_traits(&traits) {
         font.properties()
     } else {
         trait_properties(&native_font, &traits)
@@ -1262,11 +1267,36 @@ mod tests {
 
     #[test]
     fn trait_properties_match_font_kits_for_system_fonts() {
-        use super::trait_properties;
+        use super::{font_properties, font_trait, has_number_traits, trait_properties};
+        use core_foundation::{
+            base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, number::CFNumber,
+            string::CFString,
+        };
+        use core_text::font_descriptor::{
+            CTFontTraits, kCTFontSlantTrait, kCTFontWeightTrait, kCTFontWidthTrait,
+        };
         use font_kit::source::SystemSource;
 
+        // The traits as iOS 26 gives them: a CFBoolean `false` where the value is 0.
+        fn with_boolean_zeros(traits: &CTFontTraits) -> CTFontTraits {
+            // SAFETY: Core Text's trait keys are constant strings.
+            let keys = unsafe { [kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait] };
+            let pairs = keys.map(|key| {
+                let value = font_trait(traits, key).expect("a system font has this trait");
+                let value = if value == 0.0 {
+                    CFBoolean::false_value().as_CFType()
+                } else {
+                    CFNumber::from(value).as_CFType()
+                };
+                // SAFETY: `key` is a valid constant CFString.
+                (unsafe { CFString::wrap_under_get_rule(key) }, value)
+            });
+            CFDictionary::from_CFType_pairs(&pairs)
+        }
+
         let source = SystemSource::new();
-        let mut checked = 0;
+        let mut compared_with_font_kit = 0;
+        let mut boolean_faces = 0;
         for name in [
             "Helvetica",
             "Helvetica Neue",
@@ -1281,16 +1311,36 @@ mod tests {
                 let Ok(font) = handle.load() else {
                     continue;
                 };
-                let traits = font.native_font().all_traits();
+                let native_font = font.native_font();
+                let traits = native_font.all_traits();
+                let properties = trait_properties(&native_font, &traits);
+                assert_eq!(font_properties(&font), properties, "{name}");
+
+                let boolean_traits = with_boolean_zeros(&traits);
                 assert_eq!(
-                    trait_properties(&font.native_font(), &traits),
-                    font.properties(),
-                    "{name}"
+                    trait_properties(&native_font, &boolean_traits),
+                    properties,
+                    "{name} with boolean zeros"
                 );
-                checked += 1;
+
+                // font-kit panics on a face with a boolean trait, which iOS 26 has.
+                if has_number_traits(&traits) {
+                    assert_eq!(font.properties(), properties, "{name}");
+                    compared_with_font_kit += 1;
+                }
+                if !has_number_traits(&boolean_traits) {
+                    boolean_faces += 1;
+                }
             }
         }
-        assert!(checked > 0, "no system font to compare with");
+        assert!(boolean_faces > 0, "no system font has a trait that is 0");
+        // On iOS 26 every face may have a boolean trait.
+        if cfg!(target_os = "macos") {
+            assert!(
+                compared_with_font_kit > 0,
+                "no system font to compare with font-kit"
+            );
+        }
     }
 
     #[test]
